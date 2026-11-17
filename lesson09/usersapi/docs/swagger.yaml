@@ -1,0 +1,245 @@
+basePath: /api/v1
+definitions:
+  main.CreateUserRequest:
+    properties:
+      age:
+        example: 30
+        type: integer
+      name:
+        example: Alice
+        type: string
+    type: object
+  main.ErrorResponse:
+    properties:
+      code:
+        example: VALIDATION_ERROR
+        type: string
+      error:
+        example: title required
+        type: string
+    type: object
+  main.Task:
+    properties:
+      done:
+        example: false
+        type: boolean
+      id:
+        example: 1
+        type: integer
+      title:
+        example: Сдать ДЗ
+        type: string
+    type: object
+  main.TaskRequest:
+    properties:
+      done:
+        example: false
+        type: boolean
+      title:
+        example: Сдать ДЗ
+        type: string
+    type: object
+  main.TasksListResponse:
+    properties:
+      items:
+        items:
+          $ref: '#/definitions/main.Task'
+        type: array
+      limit:
+        example: 10
+        type: integer
+      offset:
+        example: 0
+        type: integer
+      total:
+        example: 1
+        type: integer
+    type: object
+  main.User:
+    properties:
+      age:
+        example: 30
+        type: integer
+      id:
+        example: 1
+        type: integer
+      name:
+        example: Alice
+        type: string
+    type: object
+info:
+  contact: {}
+  title: Users API
+  version: "1.0"
+paths:
+  /status:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: сервис работает
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+      summary: Статус сервиса
+      tags:
+      - status
+  /tasks:
+    get:
+      parameters:
+      - default: 10
+        description: размер страницы (1..100)
+        in: query
+        name: limit
+        type: integer
+      - default: 0
+        description: сдвиг от начала списка
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/main.TasksListResponse'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/main.ErrorResponse'
+      summary: Список задач
+      tags:
+      - tasks
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: данные задачи
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/main.TaskRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/main.Task'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/main.ErrorResponse'
+      summary: Создать задачу
+      tags:
+      - tasks
+  /tasks/{id}:
+    delete:
+      parameters:
+      - description: ID задачи
+        in: path
+        name: id
+        required: true
+        type: integer
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/main.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/main.ErrorResponse'
+      summary: Удалить задачу
+      tags:
+      - tasks
+    get:
+      parameters:
+      - description: ID задачи
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/main.Task'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/main.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/main.ErrorResponse'
+      summary: Получить задачу
+      tags:
+      - tasks
+    put:
+      consumes:
+      - application/json
+      parameters:
+      - description: ID задачи
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: данные задачи
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/main.TaskRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/main.Task'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/main.ErrorResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/main.ErrorResponse'
+      summary: Заменить задачу
+      tags:
+      - tasks
+  /users:
+    post:
+      consumes:
+      - application/json
+      parameters:
+      - description: данные пользователя
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/main.CreateUserRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/main.User'
+        "400":
+          description: Bad Request
+          schema:
+            $ref: '#/definitions/main.ErrorResponse'
+      summary: Создать пользователя
+      tags:
+      - users
+swagger: "2.0"
