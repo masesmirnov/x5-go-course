@@ -16,6 +16,10 @@
 | 9 | [Проектирование API-контрактов и Swagger](lesson09) | CRUD задач с пагинацией и Swagger |
 | 10 | [Текущий контроль](https://github.com/masesmirnov/x5-go-course/tree/control/project) | Сервис заказов |
 
+| Бонус | Задание |
+| --- | --- |
+| Тема 2 | [СР-1, аналитика продаж](bonus/sales-analytics) |
+
 Каждый пуш GitHub сам прогоняет через gofmt, golangci-lint и тесты на Linux, macOS и Windows, а вывод всех программ видно прямо в прогоне. Локально всё запускается из корня:
 
 ```sh
