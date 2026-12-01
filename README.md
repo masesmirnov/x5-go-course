@@ -15,6 +15,7 @@
 | 8 | [HTTP-сервер на net/http](lesson08) | Сервис пользователей на chi с логами |
 | 9 | [Проектирование API-контрактов и Swagger](lesson09) | CRUD задач с пагинацией и Swagger |
 | 10 | [Текущий контроль](https://github.com/masesmirnov/x5-go-course/tree/control/project) | Сервис заказов |
+| 14 | [Данные и персистентность](lesson14) | Пользователи и задачи в PostgreSQL |
 
 | Бонус | Задание |
 | --- | --- |
