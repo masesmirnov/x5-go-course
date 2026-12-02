@@ -1,26 +1,38 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
 
+	"github.com/masesmirnov/x5-go-course/project/internal/auth"
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
 )
 
 const (
 	codeInvalidJSON             = "INVALID_JSON"
 	codeInvalidID               = "INVALID_ID"
+	codeInvalidQuery            = "INVALID_QUERY"
 	codeValidation              = "VALIDATION_ERROR"
 	codeInvalidStatus           = "INVALID_STATUS"
+	codeUnauthorized            = "UNAUTHORIZED"
+	codeInvalidCredentials      = "INVALID_CREDENTIALS"
+	codeForbidden               = "FORBIDDEN"
+	codeLoginTaken              = "LOGIN_TAKEN"
 	codeOrderNotFound           = "ORDER_NOT_FOUND"
 	codeInvalidStatusTransition = "INVALID_STATUS_TRANSITION"
+	codeConcurrentUpdate        = "CONCURRENT_UPDATE"
 	codeInternal                = "INTERNAL_ERROR"
+	codeNotReady                = "NOT_READY"
+	codeRequestCancelled        = "REQUEST_CANCELLED"
+	codeTimeout                 = "TIMEOUT"
 )
 
 var (
-	errInvalidJSON = errors.New("request body must be valid JSON")
-	errInvalidID   = errors.New("order id must be a positive integer")
+	errInvalidJSON  = errors.New("request body must be valid JSON")
+	errInvalidID    = errors.New("order id must be a positive integer")
+	errMissingToken = errors.New("authorization token is required")
 )
 
 type ErrorResponse struct {
@@ -34,6 +46,22 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) 
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: codeInvalidJSON})
 	case errors.Is(err, errInvalidID):
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: codeInvalidID})
+	case errors.Is(err, order.ErrInvalidFilter):
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: codeInvalidQuery})
+	case errors.Is(err, errMissingToken):
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: err.Error(), Code: codeUnauthorized})
+	case errors.Is(err, auth.ErrInvalidToken):
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "token is invalid or expired", Code: codeUnauthorized})
+	case errors.Is(err, auth.ErrInvalidCredentials):
+		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: auth.ErrInvalidCredentials.Error(), Code: codeInvalidCredentials})
+	case errors.Is(err, auth.ErrInvalidUser):
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: codeValidation})
+	case errors.Is(err, auth.ErrLoginTaken):
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: auth.ErrLoginTaken.Error(), Code: codeLoginTaken})
+	case errors.Is(err, order.ErrForbidden):
+		writeJSON(w, http.StatusForbidden, ErrorResponse{Error: err.Error(), Code: codeForbidden})
 	case errors.Is(err, order.ErrInvalidOrder):
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: codeValidation})
 	case errors.Is(err, order.ErrInvalidStatus):
@@ -42,11 +70,23 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) 
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: order.ErrOrderNotFound.Error(), Code: codeOrderNotFound})
 	case errors.Is(err, order.ErrInvalidStatusTransition):
 		writeJSON(w, http.StatusConflict, ErrorResponse{Error: err.Error(), Code: codeInvalidStatusTransition})
+	case errors.Is(err, order.ErrConcurrentUpdate):
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: order.ErrConcurrentUpdate.Error(), Code: codeConcurrentUpdate})
+	case errors.Is(err, context.Canceled):
+		h.logger.InfoContext(r.Context(), "request cancelled by client", h.errorAttrs(r, err)...)
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "request was cancelled", Code: codeRequestCancelled})
+	case errors.Is(err, context.DeadlineExceeded):
+		h.logger.WarnContext(r.Context(), "request deadline exceeded", h.errorAttrs(r, err)...)
+		writeJSON(w, http.StatusGatewayTimeout, ErrorResponse{Error: "request took too long", Code: codeTimeout})
 	default:
-		h.logger.ErrorContext(r.Context(), "request failed",
-			slog.String("error", err.Error()),
-			slog.String("request_id", requestIDFrom(r.Context())),
-		)
+		h.logger.ErrorContext(r.Context(), "request failed", h.errorAttrs(r, err)...)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "internal server error", Code: codeInternal})
+	}
+}
+
+func (h *Handler) errorAttrs(r *http.Request, err error) []any {
+	return []any{
+		slog.String("error", err.Error()),
+		slog.String("request_id", requestIDFrom(r.Context())),
 	}
 }

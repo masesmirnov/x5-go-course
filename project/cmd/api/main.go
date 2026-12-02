@@ -1,50 +1,142 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	_ "github.com/masesmirnov/x5-go-course/project/docs"
+	"github.com/masesmirnov/x5-go-course/project/internal/auth"
+	"github.com/masesmirnov/x5-go-course/project/internal/config"
 	"github.com/masesmirnov/x5-go-course/project/internal/handler"
-	"github.com/masesmirnov/x5-go-course/project/internal/repository/memory"
+	"github.com/masesmirnov/x5-go-course/project/internal/repository/postgres"
 	"github.com/masesmirnov/x5-go-course/project/internal/service"
 )
 
-//	@title			Сервис заказов
-//	@version		1.0
-//	@description	Backend-сервис заказов: создание заказа, получение заказа и списка, смена статуса и история статусов.
-//	@BasePath		/
+//	@title						Сервис заказов
+//	@version					1.0
+//	@description				Backend-сервис заказов: создание заказа, получение заказа и списка, смена статуса и история статусов.
+//	@BasePath					/
+//	@securityDefinitions.apikey	BearerAuth
+//	@in							header
+//	@name						Authorization
+//	@description				Токен из /api/v1/auth/login в виде "Bearer <токен>"
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	repository := memory.NewOrderRepository()
-	orderService := service.NewOrderService(repository)
-	router := handler.NewRouter(orderService, logger)
+	healthcheck := flag.Bool("healthcheck", false, "check that the running service is ready and exit")
+	flag.Parse()
 
-	address := envOrDefault("HTTP_ADDR", ":8080")
-	logger.Info("starting HTTP server", slog.String("address", address))
-
-	server := &http.Server{
-		Addr:              address,
-		Handler:           router,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
+	action := run
+	if *healthcheck {
+		action = checkReady
 	}
-
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		logger.Error("HTTP server stopped", slog.String("error", err.Error()))
+	if err := action(); err != nil {
+		fmt.Fprintln(os.Stderr, "orders:", err)
 		os.Exit(1)
 	}
 }
 
-func envOrDefault(key, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
 	}
-	return fallback
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := postgres.NewPool(ctx, postgres.PoolConfig{
+		DatabaseURL:     cfg.DatabaseURL,
+		MaxConns:        cfg.DBMaxConns,
+		MinConns:        cfg.DBMinConns,
+		ConnMaxLifetime: cfg.DBConnMaxLifetime,
+	})
+	if err != nil {
+		return fmt.Errorf("connect to database: %w", err)
+	}
+	defer func() {
+		pool.Close()
+		logger.Info("database connections closed")
+	}()
+
+	tokens, err := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTTTL)
+	if err != nil {
+		return fmt.Errorf("configure tokens: %w", err)
+	}
+	authService := auth.NewService(postgres.NewUserRepository(pool), tokens)
+	if cfg.OperatorLogin != "" {
+		operator := auth.Credentials{Login: cfg.OperatorLogin, Password: cfg.OperatorPassword}
+		if err := authService.EnsureOperator(ctx, operator); err != nil {
+			return fmt.Errorf("create operator: %w", err)
+		}
+	}
+
+	server := &http.Server{
+		Addr: cfg.HTTPAddr,
+		Handler: handler.NewRouter(handler.Dependencies{
+			Orders:         service.NewOrderService(postgres.NewOrderRepository(pool)),
+			Auth:           authService,
+			Tokens:         tokens,
+			Storage:        pool,
+			Logger:         logger,
+			RequestTimeout: cfg.RequestTimeout,
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      cfg.RequestTimeout + 5*time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		logger.Info("HTTP server started", slog.String("address", cfg.HTTPAddr))
+		serverErr <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serverErr:
+		return fmt.Errorf("HTTP server: %w", err)
+	case <-ctx.Done():
+		logger.Info("shutdown signal received, waiting for active requests")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown HTTP server: %w", err)
+	}
+	if err := <-serverErr; !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("HTTP server: %w", err)
+	}
+	logger.Info("HTTP server stopped, all active requests completed")
+	return nil
+}
+
+func checkReady() error {
+	_, port, err := net.SplitHostPort(os.Getenv("HTTP_ADDR"))
+	if err != nil {
+		port = "8080"
+	}
+
+	client := http.Client{Timeout: 2 * time.Second}
+	response, err := client.Get("http://127.0.0.1:" + port + "/ready")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = response.Body.Close() }()
+
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("service is not ready: %s", response.Status)
+	}
+	return nil
 }

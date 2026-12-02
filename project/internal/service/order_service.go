@@ -2,24 +2,25 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
 )
 
+const statusUpdateAttempts = 3
+
 type OrderService struct {
 	repository order.Repository
-	statusMu   sync.Mutex
 }
 
 func NewOrderService(repository order.Repository) *OrderService {
 	return &OrderService{repository: repository}
 }
 
-func (s *OrderService) Create(ctx context.Context, input order.CreateOrderInput) (order.Order, error) {
-	created, err := order.New(input.Items, time.Now().UTC())
+func (s *OrderService) Create(ctx context.Context, actor order.Actor, input order.CreateOrderInput) (order.Order, error) {
+	created, err := order.New(actor.UserID, input.Items, now())
 	if err != nil {
 		return order.Order{}, err
 	}
@@ -31,45 +32,75 @@ func (s *OrderService) Create(ctx context.Context, input order.CreateOrderInput)
 	return saved, nil
 }
 
-func (s *OrderService) GetByID(ctx context.Context, id int64) (order.Order, error) {
+func (s *OrderService) GetByID(ctx context.Context, actor order.Actor, id int64) (order.Order, error) {
 	found, err := s.repository.GetByID(ctx, id)
 	if err != nil {
 		return order.Order{}, fmt.Errorf("get order %d: %w", id, err)
 	}
+	if !actor.CanSee(found) {
+		return order.Order{}, fmt.Errorf("get order %d: %w", id, order.ErrOrderNotFound)
+	}
 	return found, nil
 }
 
-func (s *OrderService) List(ctx context.Context) ([]order.Order, error) {
-	orders, err := s.repository.List(ctx)
+func (s *OrderService) List(ctx context.Context, actor order.Actor, filter order.ListFilter) ([]order.Order, error) {
+	if filter.Status != "" && !filter.Status.Valid() {
+		return nil, fmt.Errorf("%w: %q", order.ErrInvalidStatus, filter.Status)
+	}
+	if filter.Limit == 0 {
+		filter.Limit = order.DefaultListLimit
+	}
+	if filter.Limit < 0 || filter.Limit > order.MaxListLimit {
+		return nil, fmt.Errorf("%w: limit must be between 1 and %d", order.ErrInvalidFilter, order.MaxListLimit)
+	}
+	if filter.Offset < 0 {
+		return nil, fmt.Errorf("%w: offset must not be negative", order.ErrInvalidFilter)
+	}
+	if !actor.Operator {
+		filter.CustomerID = actor.UserID
+	}
+
+	orders, err := s.repository.List(ctx, filter)
 	if err != nil {
 		return nil, fmt.Errorf("list orders: %w", err)
 	}
 	return orders, nil
 }
 
-func (s *OrderService) UpdateStatus(ctx context.Context, id int64, status order.Status) (order.Order, error) {
-	s.statusMu.Lock()
-	defer s.statusMu.Unlock()
-
-	current, err := s.repository.GetByID(ctx, id)
-	if err != nil {
-		return order.Order{}, fmt.Errorf("get order %d: %w", id, err)
-	}
-	if err := current.ChangeStatus(status, time.Now().UTC()); err != nil {
-		return order.Order{}, err
+func (s *OrderService) UpdateStatus(ctx context.Context, actor order.Actor, id int64, status order.Status) (order.Order, error) {
+	if !actor.Operator {
+		return order.Order{}, fmt.Errorf("%w: only an operator can change the order status", order.ErrForbidden)
 	}
 
-	updated, err := s.repository.Update(ctx, current)
-	if err != nil {
-		return order.Order{}, fmt.Errorf("update order %d: %w", id, err)
+	for attempt := 0; attempt < statusUpdateAttempts; attempt++ {
+		current, err := s.repository.GetByID(ctx, id)
+		if err != nil {
+			return order.Order{}, fmt.Errorf("get order %d: %w", id, err)
+		}
+		if err := current.ChangeStatus(status, now()); err != nil {
+			return order.Order{}, err
+		}
+
+		updated, err := s.repository.Update(ctx, current)
+		if errors.Is(err, order.ErrConcurrentUpdate) {
+			continue
+		}
+		if err != nil {
+			return order.Order{}, fmt.Errorf("update order %d: %w", id, err)
+		}
+		return updated, nil
 	}
-	return updated, nil
+	return order.Order{}, fmt.Errorf("update order %d: %w", id, order.ErrConcurrentUpdate)
 }
 
-func (s *OrderService) History(ctx context.Context, id int64) ([]order.StatusChange, error) {
-	found, err := s.repository.GetByID(ctx, id)
+func (s *OrderService) History(ctx context.Context, actor order.Actor, id int64) ([]order.StatusChange, error) {
+	found, err := s.GetByID(ctx, actor, id)
 	if err != nil {
-		return nil, fmt.Errorf("get order %d: %w", id, err)
+		return nil, err
 	}
 	return found.History, nil
+}
+
+func now() time.Time {
+	return time.Now().UTC().Truncate(time.Microsecond)
 }

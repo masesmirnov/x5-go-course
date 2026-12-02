@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 
@@ -13,7 +14,11 @@ import (
 	"github.com/masesmirnov/x5-go-course/project/internal/service"
 )
 
-var errStorage = errors.New("storage is unavailable")
+var (
+	errStorage = errors.New("storage is unavailable")
+	customer   = order.Actor{UserID: 1}
+	operator   = order.Actor{UserID: 100, Operator: true}
+)
 
 type fakeRepository struct {
 	mu        sync.Mutex
@@ -21,6 +26,8 @@ type fakeRepository struct {
 	createErr error
 	listErr   error
 	updateErr error
+	conflicts int
+	filter    order.ListFilter
 }
 
 func (r *fakeRepository) Create(_ context.Context, value order.Order) (order.Order, error) {
@@ -42,16 +49,19 @@ func (r *fakeRepository) GetByID(_ context.Context, id int64) (order.Order, erro
 	if id < 1 || id > int64(len(r.orders)) {
 		return order.Order{}, order.ErrOrderNotFound
 	}
-	return r.orders[id-1], nil
+	found := r.orders[id-1]
+	found.History = slices.Clone(found.History)
+	return found, nil
 }
 
-func (r *fakeRepository) List(_ context.Context) ([]order.Order, error) {
+func (r *fakeRepository) List(_ context.Context, filter order.ListFilter) ([]order.Order, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	if r.listErr != nil {
 		return nil, r.listErr
 	}
+	r.filter = filter
 	return r.orders, nil
 }
 
@@ -65,6 +75,14 @@ func (r *fakeRepository) Update(_ context.Context, value order.Order) (order.Ord
 	if value.ID < 1 || value.ID > int64(len(r.orders)) {
 		return order.Order{}, order.ErrOrderNotFound
 	}
+	if r.conflicts > 0 {
+		r.conflicts--
+		return order.Order{}, order.ErrConcurrentUpdate
+	}
+	if r.orders[value.ID-1].Version != value.Version {
+		return order.Order{}, order.ErrConcurrentUpdate
+	}
+	value.Version++
 	r.orders[value.ID-1] = value
 	return value, nil
 }
@@ -76,11 +94,11 @@ func keyboard() order.Item {
 func newOrderIn(t *testing.T, svc *service.OrderService, path ...order.Status) order.Order {
 	t.Helper()
 
-	created, err := svc.Create(context.Background(), order.CreateOrderInput{Items: []order.Item{keyboard()}})
+	created, err := svc.Create(context.Background(), customer, order.CreateOrderInput{Items: []order.Item{keyboard()}})
 	require.NoError(t, err)
 
 	for _, status := range path {
-		created, err = svc.UpdateStatus(context.Background(), created.ID, status)
+		created, err = svc.UpdateStatus(context.Background(), operator, created.ID, status)
 		require.NoError(t, err)
 	}
 	return created
@@ -142,7 +160,7 @@ func TestOrderService_Create(t *testing.T) {
 			repository := &fakeRepository{createErr: tt.createErr}
 			svc := service.NewOrderService(repository)
 
-			got, err := svc.Create(context.Background(), order.CreateOrderInput{Items: tt.items})
+			got, err := svc.Create(context.Background(), customer, order.CreateOrderInput{Items: tt.items})
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -151,6 +169,7 @@ func TestOrderService_Create(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, int64(1), got.ID)
+			assert.Equal(t, customer.UserID, got.CustomerID)
 			assert.Equal(t, tt.items, got.Items)
 			assert.Equal(t, tt.wantTotal, got.TotalPrice)
 			assert.Equal(t, order.StatusNew, got.Status)
@@ -181,7 +200,7 @@ func TestOrderService_GetByID(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := svc.GetByID(context.Background(), tt.id)
+			got, err := svc.GetByID(context.Background(), operator, tt.id)
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -203,18 +222,52 @@ func TestOrderService_List(t *testing.T) {
 		first := newOrderIn(t, svc)
 		second := newOrderIn(t, svc, order.StatusProcessing)
 
-		got, err := svc.List(context.Background())
+		got, err := svc.List(context.Background(), operator, order.ListFilter{})
 
 		require.NoError(t, err)
 		assert.Equal(t, []order.Order{first, second}, got)
 	})
+
+	t.Run("default page size", func(t *testing.T) {
+		t.Parallel()
+
+		repository := &fakeRepository{}
+		svc := service.NewOrderService(repository)
+
+		_, err := svc.List(context.Background(), operator, order.ListFilter{Status: order.StatusNew, Offset: 10})
+
+		require.NoError(t, err)
+		assert.Equal(t, order.ListFilter{Status: order.StatusNew, Limit: order.DefaultListLimit, Offset: 10}, repository.filter)
+	})
+
+	invalid := []struct {
+		name    string
+		filter  order.ListFilter
+		wantErr error
+	}{
+		{name: "negative limit", filter: order.ListFilter{Limit: -1}, wantErr: order.ErrInvalidFilter},
+		{name: "limit above maximum", filter: order.ListFilter{Limit: order.MaxListLimit + 1}, wantErr: order.ErrInvalidFilter},
+		{name: "negative offset", filter: order.ListFilter{Offset: -1}, wantErr: order.ErrInvalidFilter},
+		{name: "unknown status", filter: order.ListFilter{Status: "shipped"}, wantErr: order.ErrInvalidStatus},
+	}
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			svc := service.NewOrderService(&fakeRepository{})
+
+			_, err := svc.List(context.Background(), operator, tt.filter)
+
+			require.ErrorIs(t, err, tt.wantErr)
+		})
+	}
 
 	t.Run("storage failure", func(t *testing.T) {
 		t.Parallel()
 
 		svc := service.NewOrderService(&fakeRepository{listErr: errStorage})
 
-		_, err := svc.List(context.Background())
+		_, err := svc.List(context.Background(), operator, order.ListFilter{})
 
 		require.ErrorIs(t, err, errStorage)
 	})
@@ -270,9 +323,9 @@ func TestOrderService_UpdateStatus(t *testing.T) {
 			svc := service.NewOrderService(&fakeRepository{})
 			before := newOrderIn(t, svc, tt.path...)
 
-			got, err := svc.UpdateStatus(context.Background(), before.ID, tt.next)
+			got, err := svc.UpdateStatus(context.Background(), operator, before.ID, tt.next)
 
-			stored, getErr := svc.GetByID(context.Background(), before.ID)
+			stored, getErr := svc.GetByID(context.Background(), operator, before.ID)
 			require.NoError(t, getErr)
 
 			if tt.wantErr != nil {
@@ -293,7 +346,7 @@ func TestOrderService_UpdateStatus(t *testing.T) {
 
 		svc := service.NewOrderService(&fakeRepository{})
 
-		_, err := svc.UpdateStatus(context.Background(), 1, order.StatusProcessing)
+		_, err := svc.UpdateStatus(context.Background(), operator, 1, order.StatusProcessing)
 
 		require.ErrorIs(t, err, order.ErrOrderNotFound)
 	})
@@ -306,10 +359,43 @@ func TestOrderService_UpdateStatus(t *testing.T) {
 		created := newOrderIn(t, svc)
 		repository.updateErr = errStorage
 
-		_, err := svc.UpdateStatus(context.Background(), created.ID, order.StatusProcessing)
+		_, err := svc.UpdateStatus(context.Background(), operator, created.ID, order.StatusProcessing)
 
 		require.ErrorIs(t, err, errStorage)
 	})
+}
+
+func TestOrderService_UpdateStatus_RetriesAfterConflict(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		conflicts int
+		wantErr   error
+	}{
+		{name: "succeeds on the second attempt", conflicts: 1},
+		{name: "gives up after three attempts", conflicts: 3, wantErr: order.ErrConcurrentUpdate},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			repository := &fakeRepository{}
+			svc := service.NewOrderService(repository)
+			created := newOrderIn(t, svc)
+			repository.conflicts = tt.conflicts
+
+			got, err := svc.UpdateStatus(context.Background(), operator, created.ID, order.StatusProcessing)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, order.StatusProcessing, got.Status)
+		})
+	}
 }
 
 func TestOrderService_UpdateStatus_Concurrent(t *testing.T) {
@@ -330,7 +416,7 @@ func TestOrderService_UpdateStatus_Concurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := svc.UpdateStatus(context.Background(), created.ID, next)
+			_, err := svc.UpdateStatus(context.Background(), operator, created.ID, next)
 			results <- err
 		}()
 	}
@@ -343,11 +429,12 @@ func TestOrderService_UpdateStatus_Concurrent(t *testing.T) {
 			succeeded++
 			continue
 		}
-		assert.ErrorIs(t, err, order.ErrInvalidStatusTransition)
+		conflict := errors.Is(err, order.ErrInvalidStatusTransition) || errors.Is(err, order.ErrConcurrentUpdate)
+		assert.True(t, conflict, "unexpected error: %v", err)
 	}
 	assert.Equal(t, 1, succeeded)
 
-	history, err := svc.History(context.Background(), created.ID)
+	history, err := svc.History(context.Background(), operator, created.ID)
 	require.NoError(t, err)
 	assert.Len(t, history, 3)
 }
@@ -361,7 +448,7 @@ func TestOrderService_History(t *testing.T) {
 		svc := service.NewOrderService(&fakeRepository{})
 		created := newOrderIn(t, svc, order.StatusProcessing, order.StatusCompleted)
 
-		history, err := svc.History(context.Background(), created.ID)
+		history, err := svc.History(context.Background(), operator, created.ID)
 
 		require.NoError(t, err)
 		require.Len(t, history, 3)
@@ -378,8 +465,56 @@ func TestOrderService_History(t *testing.T) {
 
 		svc := service.NewOrderService(&fakeRepository{})
 
-		_, err := svc.History(context.Background(), 1)
+		_, err := svc.History(context.Background(), operator, 1)
 
 		require.ErrorIs(t, err, order.ErrOrderNotFound)
+	})
+}
+
+func TestOrderService_AccessRules(t *testing.T) {
+	t.Parallel()
+
+	stranger := order.Actor{UserID: 2}
+	repository := &fakeRepository{}
+	svc := service.NewOrderService(repository)
+	created := newOrderIn(t, svc)
+
+	t.Run("owner sees the order and its history", func(t *testing.T) {
+		found, err := svc.GetByID(context.Background(), customer, created.ID)
+		require.NoError(t, err)
+		assert.Equal(t, created, found)
+
+		history, err := svc.History(context.Background(), customer, created.ID)
+		require.NoError(t, err)
+		assert.Len(t, history, 1)
+	})
+
+	t.Run("another customer gets not found", func(t *testing.T) {
+		_, err := svc.GetByID(context.Background(), stranger, created.ID)
+		require.ErrorIs(t, err, order.ErrOrderNotFound)
+
+		_, err = svc.History(context.Background(), stranger, created.ID)
+		require.ErrorIs(t, err, order.ErrOrderNotFound)
+	})
+
+	t.Run("customer cannot change the status", func(t *testing.T) {
+		_, err := svc.UpdateStatus(context.Background(), customer, created.ID, order.StatusCancelled)
+		require.ErrorIs(t, err, order.ErrForbidden)
+
+		stored, err := svc.GetByID(context.Background(), operator, created.ID)
+		require.NoError(t, err)
+		assert.Equal(t, order.StatusNew, stored.Status)
+	})
+
+	t.Run("customer lists only own orders", func(t *testing.T) {
+		_, err := svc.List(context.Background(), stranger, order.ListFilter{})
+		require.NoError(t, err)
+		assert.Equal(t, stranger.UserID, repository.filter.CustomerID)
+	})
+
+	t.Run("operator lists all orders", func(t *testing.T) {
+		_, err := svc.List(context.Background(), operator, order.ListFilter{})
+		require.NoError(t, err)
+		assert.Zero(t, repository.filter.CustomerID)
 	})
 }

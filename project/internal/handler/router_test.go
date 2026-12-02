@@ -11,10 +11,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/masesmirnov/x5-go-course/project/internal/auth"
 	"github.com/masesmirnov/x5-go-course/project/internal/handler"
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
 	"github.com/masesmirnov/x5-go-course/project/internal/repository/memory"
@@ -23,16 +25,64 @@ import (
 
 const validOrder = `{"items":[{"name":"Keyboard","quantity":2,"price":500000},{"name":"Mouse","quantity":1,"price":150000}]}`
 
+const tokenSecret = "test-secret-that-is-long-enough-32b"
+
+var tokens = mustTokens()
+
+func mustTokens() *auth.TokenManager {
+	manager, err := auth.NewTokenManager(tokenSecret, time.Hour)
+	if err != nil {
+		panic(err)
+	}
+	return manager
+}
+
+func bearer(t *testing.T, userID int64, role auth.Role) string {
+	t.Helper()
+
+	token, err := tokens.Issue(auth.User{ID: userID, Role: role}, time.Now())
+	require.NoError(t, err)
+	return "Bearer " + token.AccessToken
+}
+
+func routerWith(orders handler.OrderService, pinger handler.Pinger, logger *slog.Logger, timeout time.Duration) http.Handler {
+	return handler.NewRouter(handler.Dependencies{
+		Orders:         orders,
+		Auth:           auth.NewService(memory.NewUserRepository(), tokens),
+		Tokens:         tokens,
+		Storage:        pinger,
+		Logger:         logger,
+		RequestTimeout: timeout,
+	})
+}
+
+type storage struct {
+	err error
+}
+
+func (s storage) Ping(context.Context) error {
+	return s.err
+}
+
 func newRouter() http.Handler {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	return handler.NewRouter(service.NewOrderService(memory.NewOrderRepository()), logger)
+	return routerWith(service.NewOrderService(memory.NewOrderRepository()), storage{}, logger, time.Second)
 }
 
 func do(t *testing.T, router http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
 
+	return doAs(t, router, bearer(t, 100, auth.RoleOperator), method, path, body)
+}
+
+func doAs(t *testing.T, router http.Handler, authorization, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+
 	request := httptest.NewRequest(method, path, strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
+	if authorization != "" {
+		request.Header.Set("Authorization", authorization)
+	}
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
 	return response
@@ -126,12 +176,72 @@ func TestListOrders(t *testing.T) {
 	do(t, router, http.MethodPost, "/api/v1/orders", validOrder)
 	do(t, router, http.MethodPost, "/api/v1/orders", validOrder)
 
+	do(t, router, http.MethodPatch, "/api/v1/orders/2/status", `{"status":"processing"}`)
+
+	tests := []struct {
+		name       string
+		query      string
+		wantStatus int
+		wantCode   string
+		wantIDs    []int64
+	}{
+		{name: "all orders", query: "", wantStatus: http.StatusOK, wantIDs: []int64{1, 2}},
+		{name: "page size", query: "?limit=1", wantStatus: http.StatusOK, wantIDs: []int64{1}},
+		{name: "offset", query: "?limit=1&offset=1", wantStatus: http.StatusOK, wantIDs: []int64{2}},
+		{name: "by status", query: "?status=processing", wantStatus: http.StatusOK, wantIDs: []int64{2}},
+		{name: "zero limit", query: "?limit=0", wantStatus: http.StatusBadRequest, wantCode: "INVALID_QUERY"},
+		{name: "limit above maximum", query: "?limit=201", wantStatus: http.StatusBadRequest, wantCode: "INVALID_QUERY"},
+		{name: "limit is not a number", query: "?limit=ten", wantStatus: http.StatusBadRequest, wantCode: "INVALID_QUERY"},
+		{name: "negative offset", query: "?offset=-1", wantStatus: http.StatusBadRequest, wantCode: "INVALID_QUERY"},
+		{name: "unknown status", query: "?status=shipped", wantStatus: http.StatusBadRequest, wantCode: "INVALID_STATUS"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			response := do(t, router, http.MethodGet, "/api/v1/orders"+tt.query, "")
+
+			require.Equal(t, tt.wantStatus, response.Code)
+			if tt.wantCode != "" {
+				assert.Equal(t, tt.wantCode, decode[handler.ErrorResponse](t, response).Code)
+				return
+			}
+			ids := make([]int64, 0)
+			for _, item := range decode[[]order.Order](t, response) {
+				ids = append(ids, item.ID)
+			}
+			assert.Equal(t, tt.wantIDs, ids)
+		})
+	}
+}
+
+func TestReady(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	svc := service.NewOrderService(memory.NewOrderRepository())
+
+	ready := do(t, routerWith(svc, storage{}, logger, time.Second), http.MethodGet, "/ready", "")
+	require.Equal(t, http.StatusOK, ready.Code)
+	assert.JSONEq(t, `{"status":"ready"}`, ready.Body.String())
+
+	down := routerWith(svc, storage{err: errors.New("connection refused")}, logger, time.Second)
+	notReady := do(t, down, http.MethodGet, "/ready", "")
+	require.Equal(t, http.StatusServiceUnavailable, notReady.Code)
+	assert.JSONEq(t, `{"error":"storage is unavailable","code":"NOT_READY"}`, notReady.Body.String())
+}
+
+func TestRequestTimeout(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	router := routerWith(failingService{wait: true}, storage{}, logger, 10*time.Millisecond)
+
 	response := do(t, router, http.MethodGet, "/api/v1/orders", "")
-	require.Equal(t, http.StatusOK, response.Code)
-	orders := decode[[]order.Order](t, response)
-	require.Len(t, orders, 2)
-	assert.Equal(t, int64(1), orders[0].ID)
-	assert.Equal(t, int64(2), orders[1].ID)
+
+	require.Equal(t, http.StatusGatewayTimeout, response.Code)
+	assert.Equal(t, "TIMEOUT", decode[handler.ErrorResponse](t, response).Code)
 }
 
 func TestGetOrder(t *testing.T) {
@@ -282,11 +392,16 @@ type failingService struct {
 	handler.OrderService
 	err   error
 	panic bool
+	wait  bool
 }
 
-func (s failingService) List(context.Context) ([]order.Order, error) {
+func (s failingService) List(ctx context.Context, _ order.Actor, _ order.ListFilter) ([]order.Order, error) {
 	if s.panic {
 		panic("storage exploded")
+	}
+	if s.wait {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	return nil, s.err
 }
@@ -307,7 +422,7 @@ func TestInternalErrorsAreNotExposed(t *testing.T) {
 			t.Parallel()
 
 			var logs bytes.Buffer
-			router := handler.NewRouter(tt.service, slog.New(slog.NewJSONHandler(&logs, nil)))
+			router := routerWith(tt.service, storage{}, slog.New(slog.NewJSONHandler(&logs, nil)), time.Second)
 
 			response := do(t, router, http.MethodGet, "/api/v1/orders", "")
 
@@ -323,13 +438,16 @@ func TestRequestLog(t *testing.T) {
 	t.Parallel()
 
 	var logs bytes.Buffer
-	router := handler.NewRouter(
+	router := routerWith(
 		service.NewOrderService(memory.NewOrderRepository()),
+		storage{},
 		slog.New(slog.NewJSONHandler(&logs, nil)),
+		time.Second,
 	)
 
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/orders/42", nil)
 	request.Header.Set("X-Request-ID", "test-request-id")
+	request.Header.Set("Authorization", bearer(t, 100, auth.RoleOperator))
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
 
@@ -358,4 +476,133 @@ func TestSwaggerUI(t *testing.T) {
 	response := do(t, newRouter(), http.MethodGet, "/swagger/index.html", "")
 
 	assert.Equal(t, http.StatusOK, response.Code)
+}
+
+func TestAuthentication(t *testing.T) {
+	t.Parallel()
+
+	expired, err := tokens.Issue(auth.User{ID: 1, Role: auth.RoleCustomer}, time.Now().Add(-2*time.Hour))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name          string
+		authorization string
+		wantStatus    int
+	}{
+		{name: "no header", authorization: "", wantStatus: http.StatusUnauthorized},
+		{name: "another scheme", authorization: "Basic YW5uYTpwYXNz", wantStatus: http.StatusUnauthorized},
+		{name: "garbage token", authorization: "Bearer not-a-token", wantStatus: http.StatusUnauthorized},
+		{name: "expired token", authorization: "Bearer " + expired.AccessToken, wantStatus: http.StatusUnauthorized},
+		{name: "valid token", authorization: bearer(t, 1, auth.RoleCustomer), wantStatus: http.StatusOK},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			response := doAs(t, newRouter(), tt.authorization, http.MethodGet, "/api/v1/orders", "")
+
+			require.Equal(t, tt.wantStatus, response.Code)
+			if tt.wantStatus == http.StatusUnauthorized {
+				assert.Equal(t, "UNAUTHORIZED", decode[handler.ErrorResponse](t, response).Code)
+				assert.Contains(t, response.Header().Get("WWW-Authenticate"), "Bearer")
+			}
+		})
+	}
+}
+
+func TestAuthorization(t *testing.T) {
+	t.Parallel()
+
+	router := newRouter()
+	anna := bearer(t, 1, auth.RoleCustomer)
+	boris := bearer(t, 2, auth.RoleCustomer)
+	operator := bearer(t, 100, auth.RoleOperator)
+
+	created := doAs(t, router, anna, http.MethodPost, "/api/v1/orders", validOrder)
+	require.Equal(t, http.StatusCreated, created.Code)
+	assert.Equal(t, int64(1), decode[order.Order](t, created).CustomerID)
+	require.Equal(t, http.StatusCreated, doAs(t, router, boris, http.MethodPost, "/api/v1/orders", validOrder).Code)
+
+	tests := []struct {
+		name          string
+		authorization string
+		method        string
+		path          string
+		body          string
+		wantStatus    int
+		wantCode      string
+	}{
+		{name: "owner reads the order", authorization: anna, method: http.MethodGet, path: "/api/v1/orders/1", wantStatus: http.StatusOK},
+		{name: "owner reads the history", authorization: anna, method: http.MethodGet, path: "/api/v1/orders/1/history", wantStatus: http.StatusOK},
+		{name: "another customer does not see the order", authorization: boris, method: http.MethodGet, path: "/api/v1/orders/1", wantStatus: http.StatusNotFound, wantCode: "ORDER_NOT_FOUND"},
+		{name: "another customer does not see the history", authorization: boris, method: http.MethodGet, path: "/api/v1/orders/1/history", wantStatus: http.StatusNotFound, wantCode: "ORDER_NOT_FOUND"},
+		{name: "operator reads any order", authorization: operator, method: http.MethodGet, path: "/api/v1/orders/1", wantStatus: http.StatusOK},
+		{name: "customer cannot change the status", authorization: anna, method: http.MethodPatch, path: "/api/v1/orders/1/status", body: `{"status":"cancelled"}`, wantStatus: http.StatusForbidden, wantCode: "FORBIDDEN"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			response := doAs(t, router, tt.authorization, tt.method, tt.path, tt.body)
+
+			require.Equal(t, tt.wantStatus, response.Code)
+			if tt.wantCode != "" {
+				assert.Equal(t, tt.wantCode, decode[handler.ErrorResponse](t, response).Code)
+			}
+		})
+	}
+
+	own := decode[[]order.Order](t, doAs(t, router, boris, http.MethodGet, "/api/v1/orders", ""))
+	require.Len(t, own, 1)
+	assert.Equal(t, int64(2), own[0].CustomerID)
+
+	all := decode[[]order.Order](t, doAs(t, router, operator, http.MethodGet, "/api/v1/orders", ""))
+	assert.Len(t, all, 2)
+}
+
+func TestRegisterAndLogin(t *testing.T) {
+	t.Parallel()
+
+	router := newRouter()
+	credentials := `{"login":"anna","password":"correct-horse"}`
+
+	registered := doAs(t, router, "", http.MethodPost, "/api/v1/auth/register", credentials)
+	require.Equal(t, http.StatusCreated, registered.Code)
+	assert.NotContains(t, registered.Body.String(), "password")
+	assert.Equal(t, auth.RoleCustomer, decode[auth.User](t, registered).Role)
+
+	tests := []struct {
+		name       string
+		path       string
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "login is taken", path: "/api/v1/auth/register", body: credentials, wantStatus: http.StatusConflict, wantCode: "LOGIN_TAKEN"},
+		{name: "short password", path: "/api/v1/auth/register", body: `{"login":"boris","password":"short"}`, wantStatus: http.StatusBadRequest, wantCode: "VALIDATION_ERROR"},
+		{name: "broken JSON", path: "/api/v1/auth/register", body: `{"login":`, wantStatus: http.StatusBadRequest, wantCode: "INVALID_JSON"},
+		{name: "wrong password", path: "/api/v1/auth/login", body: `{"login":"anna","password":"wrong-horse"}`, wantStatus: http.StatusUnauthorized, wantCode: "INVALID_CREDENTIALS"},
+		{name: "unknown login", path: "/api/v1/auth/login", body: `{"login":"boris","password":"correct-horse"}`, wantStatus: http.StatusUnauthorized, wantCode: "INVALID_CREDENTIALS"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			response := doAs(t, router, "", http.MethodPost, tt.path, tt.body)
+
+			require.Equal(t, tt.wantStatus, response.Code)
+			assert.Equal(t, tt.wantCode, decode[handler.ErrorResponse](t, response).Code)
+		})
+	}
+
+	loggedIn := doAs(t, router, "", http.MethodPost, "/api/v1/auth/login", credentials)
+	require.Equal(t, http.StatusOK, loggedIn.Code)
+	token := decode[auth.Token](t, loggedIn)
+	assert.Equal(t, "Bearer", token.TokenType)
+
+	created := doAs(t, router, "Bearer "+token.AccessToken, http.MethodPost, "/api/v1/orders", validOrder)
+	require.Equal(t, http.StatusCreated, created.Code)
 }
