@@ -476,6 +476,10 @@ paths:
         required: true
         schema:
           $ref: '#/definitions/order.CreateOrderInput'
+      - description: 'Ключ запроса: повтор с тем же ключом вернёт уже созданный заказ'
+        in: header
+        name: Idempotency-Key
+        type: string
       produces:
       - application/json
       responses:
@@ -632,6 +636,11 @@ paths:
     post:
       description: Берёт корзину покупателя, резервирует товары в каталоге, создаёт
         заказ с названиями и ценами на момент резерва и очищает корзину.
+      parameters:
+      - description: 'Ключ запроса: повтор с тем же ключом вернёт уже созданный заказ'
+        in: header
+        name: Idempotency-Key
+        type: string
       produces:
       - application/json
       responses:
@@ -648,7 +657,8 @@ paths:
           schema:
             $ref: '#/definitions/handler.ErrorResponse'
         "409":
-          description: Товара не хватает или он снят с продажи
+          description: Товара не хватает, он снят с продажи или оформление шло дольше
+            срока резерва
           schema:
             $ref: '#/definitions/handler.ErrorResponse'
         "503":

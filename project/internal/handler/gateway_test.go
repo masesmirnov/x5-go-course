@@ -26,6 +26,7 @@ import (
 	"github.com/masesmirnov/x5-go-course/project/internal/grpcserver"
 	"github.com/masesmirnov/x5-go-course/project/internal/handler"
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
+	"github.com/masesmirnov/x5-go-course/project/internal/outbox"
 	"github.com/masesmirnov/x5-go-course/project/internal/repository/memory"
 	"github.com/masesmirnov/x5-go-course/project/internal/service"
 )
@@ -75,11 +76,32 @@ func newGateway(t *testing.T) http.Handler {
 
 	catalogClient, cartClient := grpcclient.NewCatalog(connection), grpcclient.NewCart(connection)
 
+	repository := memory.NewOrderRepository()
+	worker := outbox.NewWorker(repository, map[string]outbox.Handler{
+		outbox.KindReleaseReservation: func(ctx context.Context, message outbox.Message) error {
+			return catalogClient.Release(ctx, message.Key)
+		},
+		outbox.KindOrderEvent: func(context.Context, outbox.Message) error {
+			return nil
+		},
+	}, 5*time.Millisecond, logger)
+	ctx, stop := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		worker.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		stop()
+		<-stopped
+	})
+
 	orders := httptest.NewServer(handler.NewRouter(handler.Dependencies{
-		Orders: service.NewOrderService(memory.NewOrderRepository(), &service.Checkout{
-			Cart:   cartClient,
-			Stock:  catalogClient,
-			Logger: logger,
+		Orders: service.NewOrderService(repository, &service.Checkout{
+			Cart:           cartClient,
+			Stock:          catalogClient,
+			ReservationTTL: time.Minute,
+			Logger:         logger,
 		}),
 		Auth:           auth.NewService(memory.NewUserRepository(), tokens),
 		Tokens:         tokens,
@@ -232,8 +254,10 @@ func TestGateway_CheckoutReservesStock(t *testing.T) {
 
 	cancelled := doAs(t, gateway, operator, http.MethodPatch, "/api/v1/orders/1/status", `{"status":"cancelled"}`)
 	require.Equal(t, http.StatusOK, cancelled.Code)
-	assert.Equal(t, int32(10), stockOf(t, gateway, 1))
-	assert.Equal(t, int32(3), stockOf(t, gateway, 2))
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, int32(10), stockOf(t, gateway, 1))
+		assert.Equal(c, int32(3), stockOf(t, gateway, 2))
+	}, time.Second, 10*time.Millisecond)
 }
 
 func TestGateway_ProxiesToOrders(t *testing.T) {

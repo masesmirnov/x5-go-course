@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,7 +28,32 @@ type fakeRepository struct {
 	listErr   error
 	updateErr error
 	conflicts int
-	filter    order.ListFilter
+
+	hideKeyOnce bool
+	filter      order.ListFilter
+
+	scheduleErr error
+	scheduled   []string
+	dropped     []string
+}
+
+func (r *fakeRepository) ScheduleRelease(_ context.Context, reservationID string, _ time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.scheduleErr != nil {
+		return r.scheduleErr
+	}
+	r.scheduled = append(r.scheduled, reservationID)
+	return nil
+}
+
+func (r *fakeRepository) DropRelease(_ context.Context, reservationID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.dropped = append(r.dropped, reservationID)
+	return nil
 }
 
 func (r *fakeRepository) Create(_ context.Context, value order.Order) (order.Order, error) {
@@ -36,6 +62,9 @@ func (r *fakeRepository) Create(_ context.Context, value order.Order) (order.Ord
 
 	if r.createErr != nil {
 		return order.Order{}, r.createErr
+	}
+	if value.IdempotencyKey != "" && r.indexOfKey(value.CustomerID, value.IdempotencyKey) >= 0 {
+		return order.Order{}, order.ErrDuplicateRequest
 	}
 	value.ID = int64(len(r.orders) + 1)
 	r.orders = append(r.orders, value)
@@ -52,6 +81,27 @@ func (r *fakeRepository) GetByID(_ context.Context, id int64) (order.Order, erro
 	found := r.orders[id-1]
 	found.History = slices.Clone(found.History)
 	return found, nil
+}
+
+func (r *fakeRepository) GetByIdempotencyKey(_ context.Context, customerID int64, key string) (order.Order, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.hideKeyOnce {
+		r.hideKeyOnce = false
+		return order.Order{}, order.ErrOrderNotFound
+	}
+	index := r.indexOfKey(customerID, key)
+	if index < 0 {
+		return order.Order{}, order.ErrOrderNotFound
+	}
+	return r.orders[index], nil
+}
+
+func (r *fakeRepository) indexOfKey(customerID int64, key string) int {
+	return slices.IndexFunc(r.orders, func(item order.Order) bool {
+		return item.CustomerID == customerID && item.IdempotencyKey == key
+	})
 }
 
 func (r *fakeRepository) List(_ context.Context, filter order.ListFilter) ([]order.Order, error) {

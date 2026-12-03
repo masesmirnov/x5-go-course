@@ -12,10 +12,12 @@ import (
 
 	_ "github.com/masesmirnov/x5-go-course/project/docs"
 	"github.com/masesmirnov/x5-go-course/project/internal/auth"
+	"github.com/masesmirnov/x5-go-course/project/internal/broker"
 	"github.com/masesmirnov/x5-go-course/project/internal/config"
 	"github.com/masesmirnov/x5-go-course/project/internal/grpcclient"
 	"github.com/masesmirnov/x5-go-course/project/internal/handler"
 	"github.com/masesmirnov/x5-go-course/project/internal/httpserver"
+	"github.com/masesmirnov/x5-go-course/project/internal/outbox"
 	"github.com/masesmirnov/x5-go-course/project/internal/repository/postgres"
 	"github.com/masesmirnov/x5-go-course/project/internal/service"
 )
@@ -80,6 +82,7 @@ func run() error {
 	}
 
 	var checkout *service.Checkout
+	deliveries := map[string]outbox.Handler{}
 	if cfg.CatalogAddr != "" {
 		catalogConn, err := grpcclient.Dial(cfg.CatalogAddr)
 		if err != nil {
@@ -93,12 +96,38 @@ func run() error {
 		}
 		defer func() { _ = cartConn.Close() }()
 
+		stock := grpcclient.NewCatalog(catalogConn)
 		checkout = &service.Checkout{
-			Cart:   grpcclient.NewCart(cartConn),
-			Stock:  grpcclient.NewCatalog(catalogConn),
-			Logger: logger,
+			Cart:           grpcclient.NewCart(cartConn),
+			Stock:          stock,
+			ReservationTTL: cfg.ReservationTTL,
+			Logger:         logger,
+		}
+		deliveries[outbox.KindReleaseReservation] = func(ctx context.Context, message outbox.Message) error {
+			return stock.Release(ctx, message.Key)
 		}
 	}
+
+	if len(cfg.KafkaBrokers) > 0 {
+		publisher, err := broker.NewPublisher(cfg.KafkaBrokers, cfg.KafkaTopic)
+		if err != nil {
+			return err
+		}
+		defer publisher.Close()
+		deliveries[outbox.KindOrderEvent] = publisher.Publish
+	} else {
+		deliveries[outbox.KindOrderEvent] = func(ctx context.Context, message outbox.Message) error {
+			logger.InfoContext(ctx, "order event, no broker is configured", slog.String("event", string(message.Payload)))
+			return nil
+		}
+	}
+
+	worker := outbox.NewWorker(postgres.NewOutboxRepository(pool), deliveries, cfg.OutboxInterval, logger)
+	workerStopped := make(chan struct{})
+	go func() {
+		defer close(workerStopped)
+		worker.Run(ctx)
+	}()
 
 	router := handler.NewRouter(handler.Dependencies{
 		Orders:         service.NewOrderService(postgres.NewOrderRepository(pool), checkout),
@@ -108,11 +137,15 @@ func run() error {
 		Logger:         logger,
 		RequestTimeout: cfg.RequestTimeout,
 	})
-	return httpserver.Run(ctx, router, httpserver.Config{
+	err = httpserver.Run(ctx, router, httpserver.Config{
 		Address:         cfg.HTTPAddr,
 		RequestTimeout:  cfg.RequestTimeout,
 		ShutdownTimeout: cfg.ShutdownTimeout,
 	}, logger)
+
+	stop()
+	<-workerStopped
+	return err
 }
 
 func checkReady() error {

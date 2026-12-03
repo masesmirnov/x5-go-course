@@ -2,22 +2,34 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
+	"strconv"
 	"sync"
+	"time"
 
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
+	"github.com/masesmirnov/x5-go-course/project/internal/outbox"
 )
 
+type message struct {
+	outbox.Message
+	availableAt time.Time
+}
+
 type OrderRepository struct {
-	mu     sync.RWMutex
-	items  []order.Order
-	nextID int64
+	mu            sync.RWMutex
+	items         []order.Order
+	nextID        int64
+	messages      []message
+	nextMessageID int64
 }
 
 func NewOrderRepository() *OrderRepository {
 	return &OrderRepository{
-		items:  make([]order.Order, 0),
-		nextID: 1,
+		items:         make([]order.Order, 0),
+		nextID:        1,
+		nextMessageID: 1,
 	}
 }
 
@@ -25,10 +37,33 @@ func (r *OrderRepository) Create(_ context.Context, value order.Order) (order.Or
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if value.IdempotencyKey != "" && r.indexOfKey(value.CustomerID, value.IdempotencyKey) >= 0 {
+		return order.Order{}, order.ErrDuplicateRequest
+	}
+	if value.ReservationID != "" {
+		scheduled := r.indexOfRelease(value.ReservationID)
+		if scheduled < 0 {
+			return order.Order{}, order.ErrReservationExpired
+		}
+		r.messages = slices.Delete(r.messages, scheduled, scheduled+1)
+	}
+
 	value.ID = r.nextID
 	r.nextID++
 	r.items = append(r.items, clone(value))
+	r.addEvent(value)
 	return value, nil
+}
+
+func (r *OrderRepository) GetByIdempotencyKey(_ context.Context, customerID int64, key string) (order.Order, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	index := r.indexOfKey(customerID, key)
+	if index < 0 {
+		return order.Order{}, order.ErrOrderNotFound
+	}
+	return clone(r.items[index]), nil
 }
 
 func (r *OrderRepository) GetByID(_ context.Context, id int64) (order.Order, error) {
@@ -84,12 +119,97 @@ func (r *OrderRepository) Update(_ context.Context, value order.Order) (order.Or
 
 	value.Version++
 	r.items[index] = clone(value)
+	r.addEvent(value)
+	if value.Status == order.StatusCancelled && value.ReservationID != "" {
+		r.addRelease(value.ReservationID, 0)
+	}
 	return value, nil
+}
+
+func (r *OrderRepository) ScheduleRelease(_ context.Context, reservationID string, after time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.addRelease(reservationID, after)
+	return nil
+}
+
+func (r *OrderRepository) DropRelease(_ context.Context, reservationID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if scheduled := r.indexOfRelease(reservationID); scheduled >= 0 {
+		r.messages = slices.Delete(r.messages, scheduled, scheduled+1)
+	}
+	return nil
+}
+
+func (r *OrderRepository) Claim(context.Context) (outbox.Message, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := time.Now()
+	for i := range r.messages {
+		claimed := &r.messages[i]
+		if claimed.availableAt.After(now) || r.hasEarlier(i) {
+			continue
+		}
+		claimed.availableAt = now.Add(5 * time.Second << min(claimed.Attempts, 6))
+		claimed.Attempts++
+		return claimed.Message, true, nil
+	}
+	return outbox.Message{}, false, nil
+}
+
+func (r *OrderRepository) Delete(_ context.Context, id int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.messages = slices.DeleteFunc(r.messages, func(item message) bool {
+		return item.ID == id
+	})
+	return nil
+}
+
+func (r *OrderRepository) addRelease(reservationID string, after time.Duration) {
+	r.addMessage(outbox.Message{Kind: outbox.KindReleaseReservation, Key: reservationID}, after)
+}
+
+func (r *OrderRepository) addEvent(value order.Order) {
+	payload, err := json.Marshal(value.LastEvent())
+	if err != nil {
+		panic(err)
+	}
+	r.addMessage(outbox.Message{Kind: outbox.KindOrderEvent, Key: strconv.FormatInt(value.ID, 10), Payload: payload}, 0)
+}
+
+func (r *OrderRepository) addMessage(added outbox.Message, after time.Duration) {
+	added.ID = r.nextMessageID
+	r.nextMessageID++
+	r.messages = append(r.messages, message{Message: added, availableAt: time.Now().Add(after)})
+}
+
+func (r *OrderRepository) hasEarlier(index int) bool {
+	return slices.ContainsFunc(r.messages[:index], func(earlier message) bool {
+		return earlier.Kind == r.messages[index].Kind && earlier.Key == r.messages[index].Key
+	})
 }
 
 func (r *OrderRepository) indexOf(id int64) int {
 	return slices.IndexFunc(r.items, func(item order.Order) bool {
 		return item.ID == id
+	})
+}
+
+func (r *OrderRepository) indexOfKey(customerID int64, key string) int {
+	return slices.IndexFunc(r.items, func(item order.Order) bool {
+		return item.CustomerID == customerID && item.IdempotencyKey == key
+	})
+}
+
+func (r *OrderRepository) indexOfRelease(reservationID string) int {
+	return slices.IndexFunc(r.messages, func(item message) bool {
+		return item.Kind == outbox.KindReleaseReservation && item.Key == reservationID && item.Attempts == 0
 	})
 }
 

@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
 )
 
@@ -21,15 +23,17 @@ type Cart interface {
 // Stock reserves products in the catalog service. Reserve returns order items
 // with the names and prices fixed at the moment of reservation.
 type Stock interface {
-	Reserve(ctx context.Context, items []order.StockItem) ([]order.Item, error)
-	Release(ctx context.Context, items []order.StockItem) error
+	Reserve(ctx context.Context, reservationID string, items []order.StockItem) ([]order.Item, error)
 }
 
 // Checkout holds what the order service needs to turn a cart into an order.
+// A reservation that no order has taken within ReservationTTL goes back to
+// stock.
 type Checkout struct {
-	Cart   Cart
-	Stock  Stock
-	Logger *slog.Logger
+	Cart           Cart
+	Stock          Stock
+	ReservationTTL time.Duration
+	Logger         *slog.Logger
 }
 
 type OrderService struct {
@@ -42,12 +46,28 @@ func NewOrderService(repository order.Repository, checkout *Checkout) *OrderServ
 }
 
 func (s *OrderService) Create(ctx context.Context, actor order.Actor, input order.CreateOrderInput) (order.Order, error) {
-	return s.create(ctx, actor, input.Items)
+	found, replayed, err := s.findByKey(ctx, actor, input.IdempotencyKey)
+	if err != nil || replayed {
+		return found, err
+	}
+
+	fresh, err := order.New(actor.UserID, input.Items, now())
+	if err != nil {
+		return order.Order{}, err
+	}
+	fresh.IdempotencyKey = input.IdempotencyKey
+
+	saved, _, err := s.save(ctx, fresh)
+	return saved, err
 }
 
-func (s *OrderService) Checkout(ctx context.Context, actor order.Actor) (order.Order, error) {
+func (s *OrderService) Checkout(ctx context.Context, actor order.Actor, idempotencyKey string) (order.Order, error) {
 	if s.checkout == nil {
 		return order.Order{}, order.ErrCheckoutUnavailable
+	}
+	found, replayed, err := s.findByKey(ctx, actor, idempotencyKey)
+	if err != nil || replayed {
+		return found, err
 	}
 
 	wanted, err := s.checkout.Cart.Items(ctx, actor.UserID)
@@ -58,15 +78,33 @@ func (s *OrderService) Checkout(ctx context.Context, actor order.Actor) (order.O
 		return order.Order{}, order.ErrEmptyCart
 	}
 
-	reserved, err := s.checkout.Stock.Reserve(ctx, wanted)
+	generated, err := uuid.NewV7()
 	if err != nil {
+		return order.Order{}, fmt.Errorf("generate reservation id: %w", err)
+	}
+	reservationID := generated.String()
+
+	if err := s.repository.ScheduleRelease(ctx, reservationID, s.checkout.ReservationTTL); err != nil {
+		return order.Order{}, fmt.Errorf("schedule reservation release: %w", err)
+	}
+	reserved, err := s.checkout.Stock.Reserve(ctx, reservationID, wanted)
+	if err != nil {
+		if errors.Is(err, order.ErrOutOfStock) || errors.Is(err, order.ErrProductUnavailable) {
+			s.dropRelease(ctx, reservationID)
+		}
 		return order.Order{}, fmt.Errorf("reserve stock: %w", err)
 	}
 
-	saved, err := s.create(ctx, actor, reserved)
+	fresh, err := order.New(actor.UserID, reserved, now())
 	if err != nil {
-		s.release(ctx, wanted, "order was not created")
 		return order.Order{}, err
+	}
+	fresh.IdempotencyKey = idempotencyKey
+	fresh.ReservationID = reservationID
+
+	saved, created, err := s.save(ctx, fresh)
+	if err != nil || !created {
+		return saved, err
 	}
 
 	if err := s.checkout.Cart.Clear(ctx, actor.UserID); err != nil {
@@ -135,9 +173,6 @@ func (s *OrderService) UpdateStatus(ctx context.Context, actor order.Actor, id i
 			return order.Order{}, fmt.Errorf("update order %d: %w", id, err)
 		}
 
-		if reserved := updated.Reserved(); status == order.StatusCancelled && s.checkout != nil && len(reserved) > 0 {
-			s.release(ctx, reserved, "order was cancelled")
-		}
 		return updated, nil
 	}
 	return order.Order{}, fmt.Errorf("update order %d: %w", id, order.ErrConcurrentUpdate)
@@ -151,29 +186,52 @@ func (s *OrderService) History(ctx context.Context, actor order.Actor, id int64)
 	return found.History, nil
 }
 
-func (s *OrderService) create(ctx context.Context, actor order.Actor, items []order.Item) (order.Order, error) {
-	created, err := order.New(actor.UserID, items, now())
-	if err != nil {
-		return order.Order{}, err
+// findByKey returns the order already created for this idempotency key.
+func (s *OrderService) findByKey(ctx context.Context, actor order.Actor, key string) (order.Order, bool, error) {
+	if key == "" {
+		return order.Order{}, false, nil
+	}
+	if len(key) > order.MaxIdempotencyKeyLength {
+		return order.Order{}, false, fmt.Errorf("%w: at most %d characters", order.ErrInvalidIdempotencyKey, order.MaxIdempotencyKeyLength)
 	}
 
-	saved, err := s.repository.Create(ctx, created)
-	if err != nil {
-		return order.Order{}, fmt.Errorf("create order: %w", err)
+	found, err := s.repository.GetByIdempotencyKey(ctx, actor.UserID, key)
+	if errors.Is(err, order.ErrOrderNotFound) {
+		return order.Order{}, false, nil
 	}
-	return saved, nil
+	if err != nil {
+		return order.Order{}, false, fmt.Errorf("find order by idempotency key: %w", err)
+	}
+	return found, true, nil
 }
 
-// release returns stock to the catalog. The request context may already be
-// cancelled, so the call gets its own short deadline.
-func (s *OrderService) release(ctx context.Context, items []order.StockItem, reason string) {
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+// save stores a new order. When a concurrent request with the same
+// idempotency key wins, it returns that order and created is false.
+func (s *OrderService) save(ctx context.Context, fresh order.Order) (saved order.Order, created bool, err error) {
+	saved, err = s.repository.Create(ctx, fresh)
+	if errors.Is(err, order.ErrDuplicateRequest) {
+		saved, err = s.repository.GetByIdempotencyKey(ctx, fresh.CustomerID, fresh.IdempotencyKey)
+		if err != nil {
+			return order.Order{}, false, fmt.Errorf("find order by idempotency key: %w", err)
+		}
+		return saved, false, nil
+	}
+	if err != nil {
+		return order.Order{}, false, fmt.Errorf("create order: %w", err)
+	}
+	return saved, true, nil
+}
+
+// dropRelease forgets the scheduled release of a reservation that the catalog
+// refused to make. The request context may already be cancelled, so the call
+// gets its own short deadline.
+func (s *OrderService) dropRelease(ctx context.Context, reservationID string) {
+	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 
-	if err := s.checkout.Stock.Release(releaseCtx, items); err != nil {
-		s.checkout.Logger.ErrorContext(ctx, "stock was not released",
-			slog.String("reason", reason),
-			slog.Any("items", items),
+	if err := s.repository.DropRelease(dropCtx, reservationID); err != nil {
+		s.checkout.Logger.WarnContext(ctx, "scheduled release was not dropped",
+			slog.String("reservation_id", reservationID),
 			slog.String("error", err.Error()),
 		)
 	}

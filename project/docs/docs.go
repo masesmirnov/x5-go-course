@@ -452,6 +452,12 @@ const docTemplate = `{
                         "schema": {
                             "$ref": "#/definitions/order.CreateOrderInput"
                         }
+                    },
+                    {
+                        "type": "string",
+                        "description": "Ключ запроса: повтор с тем же ключом вернёт уже созданный заказ",
+                        "name": "Idempotency-Key",
+                        "in": "header"
                     }
                 ],
                 "responses": {
@@ -497,6 +503,14 @@ const docTemplate = `{
                     "orders"
                 ],
                 "summary": "Оформить заказ из корзины",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Ключ запроса: повтор с тем же ключом вернёт уже созданный заказ",
+                        "name": "Idempotency-Key",
+                        "in": "header"
+                    }
+                ],
                 "responses": {
                     "201": {
                         "description": "Created",
@@ -517,7 +531,7 @@ const docTemplate = `{
                         }
                     },
                     "409": {
-                        "description": "Товара не хватает или он снят с продажи",
+                        "description": "Товара не хватает, он снят с продажи или оформление шло дольше срока резерва",
                         "schema": {
                             "$ref": "#/definitions/handler.ErrorResponse"
                         }

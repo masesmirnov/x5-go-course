@@ -2,14 +2,23 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
+	"github.com/masesmirnov/x5-go-course/project/internal/outbox"
 )
+
+const idempotencyKeyIndex = "orders_customer_id_idempotency_key_idx"
+
+const insertOrderEvent = `INSERT INTO outbox (kind, key, payload) VALUES ($1, $2, $3)`
 
 type OrderRepository struct {
 	pool *pgxpool.Pool
@@ -26,12 +35,31 @@ func (r *OrderRepository) Create(ctx context.Context, value order.Order) (order.
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if value.ReservationID != "" {
+		tag, err := tx.Exec(ctx,
+			`DELETE FROM outbox
+			 WHERE kind = $1 AND key = $2 AND attempts = 0`,
+			outbox.KindReleaseReservation, value.ReservationID,
+		)
+		if err != nil {
+			return order.Order{}, fmt.Errorf("take over scheduled release: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return order.Order{}, order.ErrReservationExpired
+		}
+	}
+
 	err = tx.QueryRow(ctx,
-		`INSERT INTO orders (customer_id, status, total_price, version, created_at)
-		 VALUES ($1, $2, $3, $4, $5)
+		`INSERT INTO orders (customer_id, status, total_price, version, created_at, idempotency_key, reservation_id)
+		 VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, '')::uuid)
 		 RETURNING id`,
-		value.CustomerID, value.Status, value.TotalPrice, value.Version, value.CreatedAt,
+		value.CustomerID, value.Status, value.TotalPrice, value.Version, value.CreatedAt, value.IdempotencyKey, value.ReservationID,
 	).Scan(&value.ID)
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation && pgErr.ConstraintName == idempotencyKeyIndex {
+		return order.Order{}, order.ErrDuplicateRequest
+	}
 	if err != nil {
 		return order.Order{}, fmt.Errorf("insert order: %w", err)
 	}
@@ -51,8 +79,13 @@ func (r *OrderRepository) Create(ctx context.Context, value order.Order) (order.
 			value.ID, change.Status, change.ChangedAt,
 		)
 	}
+	event, err := json.Marshal(value.LastEvent())
+	if err != nil {
+		return order.Order{}, fmt.Errorf("encode order event: %w", err)
+	}
+	batch.Queue(insertOrderEvent, outbox.KindOrderEvent, strconv.FormatInt(value.ID, 10), event)
 	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
-		return order.Order{}, fmt.Errorf("insert order items and history: %w", err)
+		return order.Order{}, fmt.Errorf("insert order items, history and event: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -63,7 +96,7 @@ func (r *OrderRepository) Create(ctx context.Context, value order.Order) (order.
 
 func (r *OrderRepository) GetByID(ctx context.Context, id int64) (order.Order, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT id, COALESCE(customer_id, 0), status, total_price, version, created_at
+		`SELECT id, COALESCE(customer_id, 0), status, total_price, version, created_at, COALESCE(reservation_id::text, '')
 		 FROM orders
 		 WHERE id = $1`,
 		id,
@@ -107,9 +140,32 @@ func (r *OrderRepository) GetByID(ctx context.Context, id int64) (order.Order, e
 	return found, nil
 }
 
+func (r *OrderRepository) GetByIdempotencyKey(ctx context.Context, customerID int64, key string) (order.Order, error) {
+	var id int64
+	err := r.pool.QueryRow(ctx,
+		`SELECT id
+		 FROM orders
+		 WHERE customer_id = $1 AND idempotency_key = $2`,
+		customerID, key,
+	).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return order.Order{}, order.ErrOrderNotFound
+	}
+	if err != nil {
+		return order.Order{}, fmt.Errorf("select order by idempotency key: %w", err)
+	}
+
+	found, err := r.GetByID(ctx, id)
+	if err != nil {
+		return order.Order{}, err
+	}
+	found.IdempotencyKey = key
+	return found, nil
+}
+
 func (r *OrderRepository) List(ctx context.Context, filter order.ListFilter) ([]order.Order, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT id, COALESCE(customer_id, 0), status, total_price, version, created_at
+		`SELECT id, COALESCE(customer_id, 0), status, total_price, version, created_at, COALESCE(reservation_id::text, '')
 		 FROM orders
 		 WHERE ($1 = '' OR status = $1)
 		   AND ($4::bigint = 0 OR customer_id = $4)
@@ -181,11 +237,54 @@ func (r *OrderRepository) Update(ctx context.Context, value order.Order) (order.
 		return order.Order{}, fmt.Errorf("insert status history: %w", err)
 	}
 
+	value.Version++
+	event, err := json.Marshal(value.LastEvent())
+	if err != nil {
+		return order.Order{}, fmt.Errorf("encode order event: %w", err)
+	}
+	if _, err := tx.Exec(ctx, insertOrderEvent, outbox.KindOrderEvent, strconv.FormatInt(value.ID, 10), event); err != nil {
+		return order.Order{}, fmt.Errorf("insert order event: %w", err)
+	}
+
+	if value.Status == order.StatusCancelled && value.ReservationID != "" {
+		_, err = tx.Exec(ctx,
+			`INSERT INTO outbox (kind, key)
+			 VALUES ($1, $2)`,
+			outbox.KindReleaseReservation, value.ReservationID,
+		)
+		if err != nil {
+			return order.Order{}, fmt.Errorf("insert reservation release: %w", err)
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return order.Order{}, fmt.Errorf("commit transaction: %w", err)
 	}
-	value.Version++
 	return value, nil
+}
+
+func (r *OrderRepository) ScheduleRelease(ctx context.Context, reservationID string, after time.Duration) error {
+	_, err := r.pool.Exec(ctx,
+		`INSERT INTO outbox (kind, key, available_at)
+		 VALUES ($1, $2, now() + $3::interval)`,
+		outbox.KindReleaseReservation, reservationID, after,
+	)
+	if err != nil {
+		return fmt.Errorf("insert scheduled release: %w", err)
+	}
+	return nil
+}
+
+func (r *OrderRepository) DropRelease(ctx context.Context, reservationID string) error {
+	_, err := r.pool.Exec(ctx,
+		`DELETE FROM outbox
+		 WHERE kind = $1 AND key = $2 AND attempts = 0`,
+		outbox.KindReleaseReservation, reservationID,
+	)
+	if err != nil {
+		return fmt.Errorf("delete scheduled release: %w", err)
+	}
+	return nil
 }
 
 func (r *OrderRepository) items(ctx context.Context, orderIDs []int64) (map[int64][]order.Item, error) {
@@ -218,7 +317,7 @@ func (r *OrderRepository) items(ctx context.Context, orderIDs []int64) (map[int6
 
 func scanOrder(row pgx.CollectableRow) (order.Order, error) {
 	var found order.Order
-	err := row.Scan(&found.ID, &found.CustomerID, &found.Status, &found.TotalPrice, &found.Version, &found.CreatedAt)
+	err := row.Scan(&found.ID, &found.CustomerID, &found.Status, &found.TotalPrice, &found.Version, &found.CreatedAt, &found.ReservationID)
 	found.CreatedAt = found.CreatedAt.UTC()
 	return found, err
 }

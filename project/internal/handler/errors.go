@@ -25,6 +25,7 @@ const (
 	codeEmptyCart               = "EMPTY_CART"
 	codeOutOfStock              = "OUT_OF_STOCK"
 	codeProductUnavailable      = "PRODUCT_UNAVAILABLE"
+	codeReservationExpired      = "RESERVATION_EXPIRED"
 	codeProductNotFound         = "PRODUCT_NOT_FOUND"
 	codeCheckoutUnavailable     = "CHECKOUT_UNAVAILABLE"
 	codeServiceUnavailable      = "SERVICE_UNAVAILABLE"
@@ -83,9 +84,13 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) 
 		writeJSON(w, http.StatusConflict, ErrorResponse{Error: order.ErrOutOfStock.Error(), Code: codeOutOfStock})
 	case errors.Is(err, order.ErrProductUnavailable):
 		writeJSON(w, http.StatusConflict, ErrorResponse{Error: order.ErrProductUnavailable.Error(), Code: codeProductUnavailable})
+	case errors.Is(err, order.ErrReservationExpired):
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: order.ErrReservationExpired.Error(), Code: codeReservationExpired})
 	case errors.Is(err, order.ErrCheckoutUnavailable):
 		h.logger.WarnContext(r.Context(), "checkout dependency is unavailable", h.errorAttrs(r, err)...)
 		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: order.ErrCheckoutUnavailable.Error(), Code: codeCheckoutUnavailable})
+	case errors.Is(err, order.ErrInvalidIdempotencyKey):
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: codeValidation})
 	case errors.Is(err, order.ErrInvalidOrder):
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: codeValidation})
 	case errors.Is(err, order.ErrInvalidStatus):

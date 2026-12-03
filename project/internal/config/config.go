@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -28,6 +29,10 @@ type Config struct {
 	OperatorPassword string
 	CatalogAddr      string
 	CartAddr         string
+	ReservationTTL   time.Duration
+	OutboxInterval   time.Duration
+	KafkaBrokers     []string
+	KafkaTopic       string
 }
 
 type GRPC struct {
@@ -56,6 +61,10 @@ func Load() (Config, error) {
 		OperatorPassword: os.Getenv("OPERATOR_PASSWORD"),
 		CatalogAddr:      os.Getenv("CATALOG_GRPC_ADDR"),
 		CartAddr:         os.Getenv("CART_GRPC_ADDR"),
+		KafkaTopic:       envOrDefault("KAFKA_TOPIC", "orders.events"),
+	}
+	if brokers := os.Getenv("KAFKA_BROKERS"); brokers != "" {
+		cfg.KafkaBrokers = strings.Split(brokers, ",")
 	}
 	if cfg.JWTSecret == "" {
 		return Config{}, errors.New("JWT_SECRET is required")
@@ -78,6 +87,15 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.JWTTTL, err = envDuration("JWT_TTL", time.Hour); err != nil {
+		return Config{}, err
+	}
+	if cfg.ReservationTTL, err = envDuration("RESERVATION_TTL", 30*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.ReservationTTL <= cfg.RequestTimeout {
+		return Config{}, errors.New("RESERVATION_TTL must be longer than REQUEST_TIMEOUT")
+	}
+	if cfg.OutboxInterval, err = envDuration("OUTBOX_INTERVAL", time.Second); err != nil {
 		return Config{}, err
 	}
 	if cfg.LogLevel, err = logLevel(); err != nil {

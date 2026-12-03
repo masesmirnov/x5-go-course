@@ -6,11 +6,14 @@ import (
 	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
+	"github.com/masesmirnov/x5-go-course/project/internal/outbox"
+	"github.com/masesmirnov/x5-go-course/project/internal/repository/memory"
 	"github.com/masesmirnov/x5-go-course/project/internal/service"
 )
 
@@ -34,15 +37,20 @@ func (c *fakeCart) Clear(context.Context, int64) error {
 }
 
 type fakeStock struct {
-	reserveErr error
-	reserved   []order.StockItem
-	released   []order.StockItem
+	reserveErr   error
+	onReserve    func()
+	reservations []string
+	reserved     []order.StockItem
 }
 
-func (s *fakeStock) Reserve(_ context.Context, items []order.StockItem) ([]order.Item, error) {
+func (s *fakeStock) Reserve(_ context.Context, reservationID string, items []order.StockItem) ([]order.Item, error) {
 	if s.reserveErr != nil {
 		return nil, s.reserveErr
 	}
+	if s.onReserve != nil {
+		s.onReserve()
+	}
+	s.reservations = append(s.reservations, reservationID)
 	s.reserved = items
 
 	priced := make([]order.Item, 0, len(items))
@@ -52,16 +60,27 @@ func (s *fakeStock) Reserve(_ context.Context, items []order.StockItem) ([]order
 	return priced, nil
 }
 
-func (s *fakeStock) Release(_ context.Context, items []order.StockItem) error {
-	s.released = items
-	return nil
+func drain(t *testing.T, repository *memory.OrderRepository) map[string][]string {
+	t.Helper()
+
+	keys := map[string][]string{}
+	for {
+		message, found, err := repository.Claim(context.Background())
+		require.NoError(t, err)
+		if !found {
+			return keys
+		}
+		keys[message.Kind] = append(keys[message.Kind], message.Key)
+		require.NoError(t, repository.Delete(context.Background(), message.ID))
+	}
 }
 
-func newCheckout(repository *fakeRepository, cart *fakeCart, stock *fakeStock) *service.OrderService {
+func newCheckout(repository order.Repository, cart *fakeCart, stock *fakeStock) *service.OrderService {
 	return service.NewOrderService(repository, &service.Checkout{
-		Cart:   cart,
-		Stock:  stock,
-		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		Cart:           cart,
+		Stock:          stock,
+		ReservationTTL: time.Minute,
+		Logger:         slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
 }
 
@@ -73,10 +92,10 @@ func TestOrderService_Checkout(t *testing.T) {
 	t.Run("creates an order from the cart", func(t *testing.T) {
 		t.Parallel()
 
-		cart, stock := &fakeCart{items: inCart}, &fakeStock{}
-		svc := newCheckout(&fakeRepository{}, cart, stock)
+		repository, cart, stock := &fakeRepository{}, &fakeCart{items: inCart}, &fakeStock{}
+		svc := newCheckout(repository, cart, stock)
 
-		created, err := svc.Checkout(context.Background(), customer)
+		created, err := svc.Checkout(context.Background(), customer, "")
 
 		require.NoError(t, err)
 		assert.Equal(t, customer.UserID, created.CustomerID)
@@ -85,28 +104,63 @@ func TestOrderService_Checkout(t *testing.T) {
 		require.Len(t, created.Items, 2)
 		assert.Equal(t, int64(1), created.Items[0].ProductID)
 		assert.Equal(t, inCart, stock.reserved)
-		assert.Nil(t, stock.released)
+		assert.Equal(t, []string{created.ReservationID}, stock.reservations)
+		assert.Equal(t, []string{created.ReservationID}, repository.scheduled)
+		assert.Nil(t, repository.dropped)
 		assert.True(t, cart.cleared)
 	})
 
 	failures := []struct {
-		name         string
-		cart         *fakeCart
-		stock        *fakeStock
-		repository   *fakeRepository
-		wantErr      error
-		wantReleased []order.StockItem
+		name          string
+		cart          *fakeCart
+		stock         *fakeStock
+		repository    *fakeRepository
+		wantErr       error
+		wantScheduled int
+		wantDropped   int
 	}{
 		{name: "empty cart", cart: &fakeCart{}, stock: &fakeStock{}, repository: &fakeRepository{}, wantErr: order.ErrEmptyCart},
 		{name: "cart service fails", cart: &fakeCart{itemsErr: errStorage}, stock: &fakeStock{}, repository: &fakeRepository{}, wantErr: errStorage},
-		{name: "not enough stock", cart: &fakeCart{items: inCart}, stock: &fakeStock{reserveErr: order.ErrOutOfStock}, repository: &fakeRepository{}, wantErr: order.ErrOutOfStock},
 		{
-			name:         "order is not saved, stock goes back",
-			cart:         &fakeCart{items: inCart},
-			stock:        &fakeStock{},
-			repository:   &fakeRepository{createErr: errStorage},
-			wantErr:      errStorage,
-			wantReleased: inCart,
+			name:       "nothing is reserved when the release cannot be scheduled",
+			cart:       &fakeCart{items: inCart},
+			stock:      &fakeStock{},
+			repository: &fakeRepository{scheduleErr: errStorage},
+			wantErr:    errStorage,
+		},
+		{
+			name:          "not enough stock, the release is dropped",
+			cart:          &fakeCart{items: inCart},
+			stock:         &fakeStock{reserveErr: order.ErrOutOfStock},
+			repository:    &fakeRepository{},
+			wantErr:       order.ErrOutOfStock,
+			wantScheduled: 1,
+			wantDropped:   1,
+		},
+		{
+			name:          "product is gone, the release is dropped",
+			cart:          &fakeCart{items: inCart},
+			stock:         &fakeStock{reserveErr: order.ErrProductUnavailable},
+			repository:    &fakeRepository{},
+			wantErr:       order.ErrProductUnavailable,
+			wantScheduled: 1,
+			wantDropped:   1,
+		},
+		{
+			name:          "catalog does not answer, the release stays scheduled",
+			cart:          &fakeCart{items: inCart},
+			stock:         &fakeStock{reserveErr: context.DeadlineExceeded},
+			repository:    &fakeRepository{},
+			wantErr:       context.DeadlineExceeded,
+			wantScheduled: 1,
+		},
+		{
+			name:          "order is not saved, the release stays scheduled",
+			cart:          &fakeCart{items: inCart},
+			stock:         &fakeStock{},
+			repository:    &fakeRepository{createErr: errStorage},
+			wantErr:       errStorage,
+			wantScheduled: 1,
 		},
 	}
 
@@ -116,10 +170,11 @@ func TestOrderService_Checkout(t *testing.T) {
 
 			svc := newCheckout(tt.repository, tt.cart, tt.stock)
 
-			_, err := svc.Checkout(context.Background(), customer)
+			_, err := svc.Checkout(context.Background(), customer, "")
 
 			require.ErrorIs(t, err, tt.wantErr)
-			assert.Equal(t, tt.wantReleased, tt.stock.released)
+			assert.Len(t, tt.repository.scheduled, tt.wantScheduled)
+			assert.Len(t, tt.repository.dropped, tt.wantDropped)
 			assert.False(t, tt.cart.cleared)
 			assert.Empty(t, tt.repository.orders)
 		})
@@ -128,14 +183,14 @@ func TestOrderService_Checkout(t *testing.T) {
 	t.Run("order stays when the cart is not cleared", func(t *testing.T) {
 		t.Parallel()
 
-		stock := &fakeStock{}
-		svc := newCheckout(&fakeRepository{}, &fakeCart{items: inCart, clearErr: errors.New("cart is down")}, stock)
+		repository := &fakeRepository{}
+		svc := newCheckout(repository, &fakeCart{items: inCart, clearErr: errors.New("cart is down")}, &fakeStock{})
 
-		created, err := svc.Checkout(context.Background(), customer)
+		created, err := svc.Checkout(context.Background(), customer, "")
 
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), created.ID)
-		assert.Nil(t, stock.released)
+		assert.Nil(t, repository.dropped)
 	})
 
 	t.Run("unavailable without catalog and cart", func(t *testing.T) {
@@ -143,23 +198,50 @@ func TestOrderService_Checkout(t *testing.T) {
 
 		svc := service.NewOrderService(&fakeRepository{}, nil)
 
-		_, err := svc.Checkout(context.Background(), customer)
+		_, err := svc.Checkout(context.Background(), customer, "")
 
 		require.ErrorIs(t, err, order.ErrCheckoutUnavailable)
 	})
 }
 
-func TestOrderService_CancelReturnsStock(t *testing.T) {
+func TestOrderService_Checkout_ReservationExpiresBeforeTheOrderIsSaved(t *testing.T) {
+	t.Parallel()
+
+	repository := memory.NewOrderRepository()
+	cart := &fakeCart{items: []order.StockItem{{ProductID: 1, Quantity: 2}}}
+	stock := &fakeStock{onReserve: func() {
+		require.Eventually(t, func() bool {
+			_, started, err := repository.Claim(context.Background())
+			return err == nil && started
+		}, time.Second, time.Millisecond)
+	}}
+	svc := service.NewOrderService(repository, &service.Checkout{
+		Cart:           cart,
+		Stock:          stock,
+		ReservationTTL: time.Nanosecond,
+		Logger:         slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+
+	_, err := svc.Checkout(context.Background(), customer, "")
+
+	require.ErrorIs(t, err, order.ErrReservationExpired)
+	assert.False(t, cart.cleared)
+	orders, err := repository.List(context.Background(), order.ListFilter{Limit: 10})
+	require.NoError(t, err)
+	assert.Empty(t, orders)
+}
+
+func TestOrderService_CancelSchedulesRelease(t *testing.T) {
 	t.Parallel()
 
 	inCart := []order.StockItem{{ProductID: 1, Quantity: 2}}
 
 	tests := []struct {
-		name         string
-		next         order.Status
-		wantReleased []order.StockItem
+		name        string
+		next        order.Status
+		wantRelease bool
 	}{
-		{name: "cancelled order gives the stock back", next: order.StatusCancelled, wantReleased: inCart},
+		{name: "cancelled order queues the release of its reservation", next: order.StatusCancelled, wantRelease: true},
 		{name: "processing keeps the stock", next: order.StatusProcessing},
 	}
 
@@ -167,28 +249,34 @@ func TestOrderService_CancelReturnsStock(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			stock := &fakeStock{}
-			svc := newCheckout(&fakeRepository{}, &fakeCart{items: inCart}, stock)
-			created, err := svc.Checkout(context.Background(), customer)
+			repository := memory.NewOrderRepository()
+			svc := newCheckout(repository, &fakeCart{items: inCart}, &fakeStock{})
+			created, err := svc.Checkout(context.Background(), customer, "")
 			require.NoError(t, err)
 
 			_, err = svc.UpdateStatus(context.Background(), operator, created.ID, tt.next)
-
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantReleased, stock.released)
+
+			queued := drain(t, repository)
+			assert.Equal(t, []string{"1", "1"}, queued[outbox.KindOrderEvent])
+			if tt.wantRelease {
+				assert.Equal(t, []string{created.ReservationID}, queued[outbox.KindReleaseReservation])
+			} else {
+				assert.Empty(t, queued[outbox.KindReleaseReservation])
+			}
 		})
 	}
 
 	t.Run("order without catalog products releases nothing", func(t *testing.T) {
 		t.Parallel()
 
-		stock := &fakeStock{}
-		svc := newCheckout(&fakeRepository{}, &fakeCart{}, stock)
+		repository := memory.NewOrderRepository()
+		svc := newCheckout(repository, &fakeCart{}, &fakeStock{})
 		created := newOrderIn(t, svc)
 
 		_, err := svc.UpdateStatus(context.Background(), operator, created.ID, order.StatusCancelled)
-
 		require.NoError(t, err)
-		assert.Nil(t, stock.released)
+
+		assert.Empty(t, drain(t, repository)[outbox.KindReleaseReservation])
 	})
 }
