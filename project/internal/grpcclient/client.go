@@ -33,10 +33,6 @@ var (
 // When a server goes away and its address is given to another service, the
 // client notices that the new owner does not serve what it needs, stops
 // sending calls there and looks the name up again.
-//
-// Service config lookup is disabled: by default the client asks DNS for a TXT
-// record with settings, and in a network whose DNS does not answer such
-// queries the first call waits for that lookup to time out.
 func Dial(address, service string, extra ...grpc.DialOption) (*grpc.ClientConn, error) {
 	options := append([]grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -88,7 +84,6 @@ func forwardRequestID(ctx context.Context, method string, request, reply any, co
 	return invoker(ctx, method, request, reply, connection, options...)
 }
 
-// translate turns gRPC status codes back into errors the callers understand.
 func translate(err error) error {
 	switch status.Code(err) {
 	case codes.OK:
@@ -105,7 +100,7 @@ func translate(err error) error {
 		return context.Canceled
 	case codes.DeadlineExceeded:
 		return context.DeadlineExceeded
-	case codes.Unavailable:
+	case codes.Unavailable, codes.Unimplemented:
 		return fmt.Errorf("%w: %s", ErrUnavailable, status.Convert(err).Message())
 	default:
 		return err

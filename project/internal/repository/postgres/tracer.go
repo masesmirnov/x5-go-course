@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"go.opentelemetry.io/otel"
@@ -21,11 +22,17 @@ func newQueryTracer() queryTracer {
 }
 
 func (t queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	name := "QUERY"
-	if words := strings.Fields(data.SQL); len(words) > 0 {
-		name = strings.ToUpper(words[0])
+	if !sampled(ctx) {
+		return ctx
 	}
-	return t.start(ctx, name, data.SQL)
+	name := strings.TrimLeftFunc(data.SQL, unicode.IsSpace)
+	if end := strings.IndexFunc(name, unicode.IsSpace); end >= 0 {
+		name = name[:end]
+	}
+	if name == "" {
+		name = "QUERY"
+	}
+	return t.start(ctx, strings.ToUpper(name), data.SQL)
 }
 
 func (t queryTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
@@ -33,6 +40,9 @@ func (t queryTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 }
 
 func (t queryTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	if !sampled(ctx) {
+		return ctx
+	}
 	return t.start(ctx, "BATCH", fmt.Sprintf("%d statements", data.Batch.Len()))
 }
 
@@ -42,14 +52,11 @@ func (t queryTracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 	finish(ctx, data.Err)
 }
 
-// start opens a span only inside a request that is already traced. The outbox
-// worker and the metrics collector query the database on their own every
-// second, and a trace of each such query would bury the traces of requests.
-// The statement goes into the span with placeholders, without the values.
+func sampled(ctx context.Context) bool {
+	return trace.SpanContextFromContext(ctx).IsSampled()
+}
+
 func (t queryTracer) start(ctx context.Context, name, statement string) context.Context {
-	if !trace.SpanContextFromContext(ctx).IsValid() {
-		return ctx
-	}
 	ctx, _ = t.tracer.Start(ctx, "SQL "+name,
 		trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(

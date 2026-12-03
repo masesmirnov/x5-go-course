@@ -11,6 +11,14 @@ import (
 	"github.com/masesmirnov/x5-go-course/project/internal/repository/memory"
 )
 
+func withoutTime(items []cart.Item) []cart.Item {
+	plain := make([]cart.Item, 0, len(items))
+	for _, item := range items {
+		plain = append(plain, cart.Item{ProductID: item.ProductID, Quantity: item.Quantity})
+	}
+	return plain
+}
+
 func TestService_SetItem(t *testing.T) {
 	t.Parallel()
 
@@ -47,7 +55,7 @@ func TestService_SetItem(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, items)
+			assert.Equal(t, tt.want, withoutTime(items))
 		})
 	}
 }
@@ -69,7 +77,7 @@ func TestService_CartsAreSeparate(t *testing.T) {
 
 	second, err := svc.Get(context.Background(), 2)
 	require.NoError(t, err)
-	assert.Equal(t, []cart.Item{{ProductID: 6, Quantity: 3}}, second)
+	assert.Equal(t, []cart.Item{{ProductID: 6, Quantity: 3}}, withoutTime(second))
 
 	_, err = svc.Get(context.Background(), 0)
 	require.ErrorIs(t, err, cart.ErrInvalidItem)

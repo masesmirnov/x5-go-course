@@ -4,6 +4,7 @@ import "context"
 
 const (
 	KindReleaseReservation = "release_reservation"
+	KindRemoveFromCart     = "remove_from_cart"
 	KindOrderEvent         = "order_event"
 )
 
@@ -14,8 +15,6 @@ type Message struct {
 	Payload  []byte
 	Attempts int
 
-	// TraceParent names the request that saved the message, so its delivery
-	// shows up in the trace of that request.
 	TraceParent string
 }
 

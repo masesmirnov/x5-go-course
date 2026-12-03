@@ -162,24 +162,34 @@ func TestProductRepository_ReserveRacingWithReleaseKeepsStock(t *testing.T) {
 	repository := newProductRepository(t)
 	items := []catalog.StockItem{{ProductID: 1, Quantity: 1}, {ProductID: 2, Quantity: 1}}
 
-	for range 20 {
+	outcomes := map[bool]int{}
+	for range 100 {
 		reservationID := uuid.NewString()
+		var reserved bool
+		start := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
+			<-start
 			_, err := repository.Reserve(context.Background(), reservationID, items)
 			if err != nil {
 				assert.ErrorIs(t, err, catalog.ErrReservationReleased)
 			}
+			reserved = err == nil
 		}()
 		go func() {
 			defer wg.Done()
+			<-start
 			assert.NoError(t, repository.Release(context.Background(), reservationID))
 		}()
+		close(start)
 		wg.Wait()
+		outcomes[reserved]++
 	}
 
+	assert.Positive(t, outcomes[true], "the reserve never won the race")
+	assert.Positive(t, outcomes[false], "the release never won the race")
 	assert.Equal(t, int32(10), stockOf(t, repository, 1))
 	assert.Equal(t, int32(3), stockOf(t, repository, 2))
 }
@@ -216,6 +226,42 @@ func TestProductRepository_ConcurrentBuyersNeverOversell(t *testing.T) {
 	assert.Zero(t, stock)
 }
 
+func withoutTime(items []cart.Item) []cart.Item {
+	plain := make([]cart.Item, 0, len(items))
+	for _, item := range items {
+		plain = append(plain, cart.Item{ProductID: item.ProductID, Quantity: item.Quantity})
+	}
+	return plain
+}
+
+func TestCartRepository_RemoveItems(t *testing.T) {
+	_, err := cartPool.Exec(context.Background(), `TRUNCATE cart_items`)
+	require.NoError(t, err)
+	repository := postgres.NewCartRepository(cartPool)
+	ctx := context.Background()
+	require.NoError(t, repository.Set(ctx, 1, cart.Item{ProductID: 5, Quantity: 1}))
+	require.NoError(t, repository.Set(ctx, 1, cart.Item{ProductID: 7, Quantity: 4}))
+	require.NoError(t, repository.Set(ctx, 1, cart.Item{ProductID: 8, Quantity: 2}))
+	require.NoError(t, repository.Set(ctx, 2, cart.Item{ProductID: 5, Quantity: 1}))
+	read, err := repository.Get(ctx, 1)
+	require.NoError(t, err)
+	require.Len(t, read, 3)
+	require.NoError(t, repository.Set(ctx, 1, cart.Item{ProductID: 7, Quantity: 4}))
+	bought := []cart.Item{read[0], read[1], {ProductID: 404, Quantity: 1, UpdatedAt: read[2].UpdatedAt}}
+
+	require.NoError(t, repository.RemoveItems(ctx, 1, bought))
+	require.NoError(t, repository.RemoveItems(ctx, 1, bought))
+	require.NoError(t, repository.RemoveItems(ctx, 1, nil))
+
+	items, err := repository.Get(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, []cart.Item{{ProductID: 7, Quantity: 4}, {ProductID: 8, Quantity: 2}}, withoutTime(items),
+		"a row put again after it was read is another row and stays")
+	other, err := repository.Get(ctx, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []cart.Item{{ProductID: 5, Quantity: 1}}, withoutTime(other))
+}
+
 func TestCartRepository(t *testing.T) {
 	_, err := cartPool.Exec(context.Background(), `TRUNCATE cart_items`)
 	require.NoError(t, err)
@@ -229,13 +275,13 @@ func TestCartRepository(t *testing.T) {
 
 	items, err := repository.Get(ctx, 1)
 	require.NoError(t, err)
-	assert.Equal(t, []cart.Item{{ProductID: 5, Quantity: 1}, {ProductID: 7, Quantity: 4}}, items)
+	assert.Equal(t, []cart.Item{{ProductID: 5, Quantity: 1}, {ProductID: 7, Quantity: 4}}, withoutTime(items))
 
 	require.NoError(t, repository.Remove(ctx, 1, 5))
 	require.NoError(t, repository.Remove(ctx, 1, 404))
 	items, err = repository.Get(ctx, 1)
 	require.NoError(t, err)
-	assert.Equal(t, []cart.Item{{ProductID: 7, Quantity: 4}}, items)
+	assert.Equal(t, []cart.Item{{ProductID: 7, Quantity: 4}}, withoutTime(items))
 
 	require.NoError(t, repository.Clear(ctx, 1))
 	items, err = repository.Get(ctx, 1)
@@ -244,7 +290,7 @@ func TestCartRepository(t *testing.T) {
 
 	other, err := repository.Get(ctx, 2)
 	require.NoError(t, err)
-	assert.Equal(t, []cart.Item{{ProductID: 7, Quantity: 9}}, other)
+	assert.Equal(t, []cart.Item{{ProductID: 7, Quantity: 9}}, withoutTime(other))
 
 	require.Error(t, repository.Set(ctx, 1, cart.Item{ProductID: 7, Quantity: 0}))
 }

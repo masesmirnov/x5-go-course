@@ -11,27 +11,17 @@ import (
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 
 	"github.com/masesmirnov/x5-go-course/project/internal/auth"
-	"github.com/masesmirnov/x5-go-course/project/internal/grpcclient"
-	"github.com/masesmirnov/x5-go-course/project/internal/order"
+	"github.com/masesmirnov/x5-go-course/project/internal/service"
 )
 
 const readinessTimeout = 2 * time.Second
-
-type OrderService interface {
-	Create(ctx context.Context, actor order.Actor, input order.CreateOrderInput) (order.Order, error)
-	Checkout(ctx context.Context, actor order.Actor, idempotencyKey string) (order.Order, error)
-	GetByID(ctx context.Context, actor order.Actor, id int64) (order.Order, error)
-	List(ctx context.Context, actor order.Actor, filter order.ListFilter) ([]order.Order, error)
-	UpdateStatus(ctx context.Context, actor order.Actor, id int64, status order.Status) (order.Order, error)
-	History(ctx context.Context, actor order.Actor, id int64) ([]order.StatusChange, error)
-}
 
 type Pinger interface {
 	Ping(ctx context.Context) error
 }
 
 type Dependencies struct {
-	Orders         OrderService
+	Orders         *service.OrderService
 	Auth           *auth.Service
 	Tokens         *auth.TokenManager
 	Storage        Pinger
@@ -40,24 +30,23 @@ type Dependencies struct {
 	RequestTimeout time.Duration
 }
 
-type Handler struct {
-	orders  OrderService
-	auth    *auth.Service
+type common struct {
 	tokens  *auth.TokenManager
-	catalog *grpcclient.Catalog
-	cart    *grpcclient.Cart
-	events  EventStream
 	storage Pinger
 	logger  *slog.Logger
 }
 
+type ordersHandler struct {
+	common
+	orders *service.OrderService
+	auth   *auth.Service
+}
+
 func NewRouter(deps Dependencies) http.Handler {
-	h := &Handler{
-		orders:  deps.Orders,
-		auth:    deps.Auth,
-		tokens:  deps.Tokens,
-		storage: deps.Storage,
-		logger:  deps.Logger,
+	h := &ordersHandler{
+		common: common{tokens: deps.Tokens, storage: deps.Storage, logger: deps.Logger},
+		orders: deps.Orders,
+		auth:   deps.Auth,
 	}
 	router := chi.NewRouter()
 	router.Use(tracingMiddleware())
@@ -66,6 +55,8 @@ func NewRouter(deps Dependencies) http.Handler {
 	router.Use(requestLoggingMiddleware(deps.Logger))
 	router.Use(recoveryMiddleware(deps.Logger))
 
+	router.NotFound(h.notFound)
+	router.MethodNotAllowed(h.methodNotAllowed)
 	router.Get("/health", h.health)
 	router.Get("/ready", h.ready)
 	router.Get("/swagger/*", httpSwagger.WrapHandler)
@@ -99,7 +90,7 @@ type statusResponse struct {
 //	@Produce		json
 //	@Success		200	{object}	statusResponse
 //	@Router			/health [get]
-func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
+func (h *common) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, statusResponse{Status: "ok"})
 }
 
@@ -112,14 +103,22 @@ func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
 //	@Success		200	{object}	statusResponse
 //	@Failure		503	{object}	ErrorResponse	"База данных или сервис за шлюзом недоступны"
 //	@Router			/ready [get]
-func (h *Handler) ready(w http.ResponseWriter, r *http.Request) {
+func (h *common) ready(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
 	defer cancel()
 
 	if err := h.storage.Ping(ctx); err != nil {
-		h.logger.WarnContext(r.Context(), "storage is not ready", slog.String("error", err.Error()))
-		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "storage is unavailable", Code: codeNotReady})
+		h.logger.WarnContext(r.Context(), "service is not ready", slog.String("error", err.Error()))
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "service is not ready", Code: codeNotReady})
 		return
 	}
 	writeJSON(w, http.StatusOK, statusResponse{Status: "ready"})
+}
+
+func (h *ordersHandler) notFound(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "route not found", Code: codeRouteNotFound})
+}
+
+func (h *common) methodNotAllowed(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusMethodNotAllowed, ErrorResponse{Error: "method is not allowed for this route", Code: codeMethodNotAllowed})
 }

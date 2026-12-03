@@ -15,11 +15,15 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/masesmirnov/x5-go-course/project/internal/auth"
+	"github.com/masesmirnov/x5-go-course/project/internal/cart"
 	"github.com/masesmirnov/x5-go-course/project/internal/catalog"
+	"github.com/masesmirnov/x5-go-course/project/internal/events"
 	"github.com/masesmirnov/x5-go-course/project/internal/grpcclient"
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
 	"github.com/masesmirnov/x5-go-course/project/internal/requestid"
 )
+
+const proxyIdleConnsPerHost = 100
 
 var errProductNotFound = errors.New("product not found")
 
@@ -29,11 +33,18 @@ type GatewayDependencies struct {
 	Tokens         *auth.TokenManager
 	Orders         http.Handler
 	Pages          http.Handler
-	Events         EventStream
+	Events         *events.Hub
 	Backends       Pinger
 	Logger         *slog.Logger
 	Metrics        prometheus.Registerer
 	RequestTimeout time.Duration
+}
+
+type gatewayHandler struct {
+	common
+	catalog *grpcclient.Catalog
+	cart    *grpcclient.Cart
+	events  *events.Hub
 }
 
 // Pingers checks several backends in order and stops at the first failure.
@@ -53,13 +64,11 @@ func (p Pingers) Ping(ctx context.Context) error {
 // are served by the gateway itself, everything else goes to the order
 // service. Events may be nil: then the feed answers that it is not configured.
 func NewGatewayRouter(deps GatewayDependencies) http.Handler {
-	h := &Handler{
+	h := &gatewayHandler{
+		common:  common{tokens: deps.Tokens, storage: deps.Backends, logger: deps.Logger},
 		catalog: deps.Catalog,
 		cart:    deps.Cart,
-		tokens:  deps.Tokens,
 		events:  deps.Events,
-		storage: deps.Backends,
-		logger:  deps.Logger,
 	}
 	router := chi.NewRouter()
 	router.Use(tracingMiddleware())
@@ -84,17 +93,20 @@ func NewGatewayRouter(deps GatewayDependencies) http.Handler {
 			r.Delete("/api/v1/cart/items/{product_id}", h.removeCartItem)
 		})
 	})
-	router.NotFound(deps.Orders.ServeHTTP)
-	router.MethodNotAllowed(deps.Orders.ServeHTTP)
+	router.NotFound(timeoutMiddleware(deps.RequestTimeout)(deps.Orders).ServeHTTP)
+	router.MethodNotAllowed(h.methodNotAllowed)
 
 	return router
 }
 
 // NewOrdersProxy forwards requests to the order service and keeps the request
 // id and the trace.
-func NewOrdersProxy(target *url.URL) http.Handler {
+func NewOrdersProxy(target *url.URL, logger *slog.Logger) http.Handler {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = proxyIdleConnsPerHost
+
 	return &httputil.ReverseProxy{
-		Transport: otelhttp.NewTransport(http.DefaultTransport),
+		Transport: otelhttp.NewTransport(transport),
 		Rewrite: func(request *httputil.ProxyRequest) {
 			request.SetURL(target)
 			request.SetXForwarded()
@@ -104,8 +116,22 @@ func NewOrdersProxy(target *url.URL) http.Handler {
 			response.Header.Del(requestid.Header)
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			writeJSON(w, http.StatusBadGateway, ErrorResponse{Error: "order service is unavailable", Code: codeServiceUnavailable})
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			attrs := []any{
+				slog.String("error", err.Error()),
+				slog.String("request_id", requestid.FromContext(r.Context())),
+			}
+			switch {
+			case errors.Is(err, context.Canceled):
+				logger.InfoContext(r.Context(), "request cancelled by client", attrs...)
+				writeJSON(w, statusClientClosedRequest, ErrorResponse{Error: "request was cancelled", Code: codeRequestCancelled})
+			case errors.Is(err, context.DeadlineExceeded):
+				logger.WarnContext(r.Context(), "order service did not answer in time", attrs...)
+				writeJSON(w, http.StatusGatewayTimeout, ErrorResponse{Error: "request took too long", Code: codeTimeout})
+			default:
+				logger.WarnContext(r.Context(), "order service is unavailable", attrs...)
+				writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "order service is unavailable", Code: codeServiceUnavailable})
+			}
 		},
 	}
 }
@@ -146,15 +172,16 @@ type cartQuantityRequest struct {
 //	@Success		200		{array}		productResponse
 //	@Failure		400		{object}	ErrorResponse	"Некорректные параметры списка"
 //	@Failure		503		{object}	ErrorResponse	"Каталог недоступен"
+//	@Failure		504		{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Router			/api/v1/catalog/products [get]
-func (h *Handler) listProducts(w http.ResponseWriter, r *http.Request) {
-	filter, err := listFilter(r)
+func (h *gatewayHandler) listProducts(w http.ResponseWriter, r *http.Request) {
+	limit, offset, err := pageFromQuery(r, catalog.MaxListLimit)
 	if err != nil {
 		h.writeError(w, r, err)
 		return
 	}
 
-	products, err := h.catalog.List(r.Context(), filter.Limit, filter.Offset)
+	products, err := h.catalog.List(r.Context(), limit, offset)
 	if err != nil {
 		h.writeError(w, r, err)
 		return
@@ -176,8 +203,9 @@ func (h *Handler) listProducts(w http.ResponseWriter, r *http.Request) {
 //	@Success	200	{object}	cartResponse
 //	@Failure	401	{object}	ErrorResponse	"Нет токена, он повреждён или просрочен"
 //	@Failure	503	{object}	ErrorResponse	"Корзина или каталог недоступны"
+//	@Failure	504	{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Router		/api/v1/cart [get]
-func (h *Handler) getCart(w http.ResponseWriter, r *http.Request) {
+func (h *gatewayHandler) getCart(w http.ResponseWriter, r *http.Request) {
 	items, err := h.cart.Items(r.Context(), actorFrom(r.Context()).UserID)
 	if err != nil {
 		h.writeError(w, r, err)
@@ -200,9 +228,11 @@ func (h *Handler) getCart(w http.ResponseWriter, r *http.Request) {
 //	@Failure		400			{object}	ErrorResponse	"Некорректный JSON, идентификатор или количество"
 //	@Failure		401			{object}	ErrorResponse	"Нет токена, он повреждён или просрочен"
 //	@Failure		404			{object}	ErrorResponse	"Такого товара нет"
+//	@Failure		413			{object}	ErrorResponse	"Тело запроса больше 1 МБ"
 //	@Failure		503			{object}	ErrorResponse	"Корзина или каталог недоступны"
+//	@Failure		504			{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Router			/api/v1/cart/items/{product_id} [put]
-func (h *Handler) setCartItem(w http.ResponseWriter, r *http.Request) {
+func (h *gatewayHandler) setCartItem(w http.ResponseWriter, r *http.Request) {
 	productID, err := productID(r)
 	if err != nil {
 		h.writeError(w, r, err)
@@ -215,6 +245,10 @@ func (h *Handler) setCartItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if input.Quantity < 0 || input.Quantity > cart.MaxQuantity {
+		h.writeError(w, r, errInvalidQuantity)
+		return
+	}
 	if input.Quantity > 0 {
 		products, err := h.catalog.Get(r.Context(), []int64{productID})
 		if err != nil {
@@ -246,8 +280,9 @@ func (h *Handler) setCartItem(w http.ResponseWriter, r *http.Request) {
 //	@Failure	400			{object}	ErrorResponse	"Некорректный идентификатор"
 //	@Failure	401			{object}	ErrorResponse	"Нет токена, он повреждён или просрочен"
 //	@Failure	503			{object}	ErrorResponse	"Корзина или каталог недоступны"
+//	@Failure	504			{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Router		/api/v1/cart/items/{product_id} [delete]
-func (h *Handler) removeCartItem(w http.ResponseWriter, r *http.Request) {
+func (h *gatewayHandler) removeCartItem(w http.ResponseWriter, r *http.Request) {
 	productID, err := productID(r)
 	if err != nil {
 		h.writeError(w, r, err)
@@ -270,8 +305,9 @@ func (h *Handler) removeCartItem(w http.ResponseWriter, r *http.Request) {
 //	@Success	204
 //	@Failure	401	{object}	ErrorResponse	"Нет токена, он повреждён или просрочен"
 //	@Failure	503	{object}	ErrorResponse	"Корзина недоступна"
+//	@Failure	504	{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Router		/api/v1/cart [delete]
-func (h *Handler) clearCart(w http.ResponseWriter, r *http.Request) {
+func (h *gatewayHandler) clearCart(w http.ResponseWriter, r *http.Request) {
 	if err := h.cart.Clear(r.Context(), actorFrom(r.Context()).UserID); err != nil {
 		h.writeError(w, r, err)
 		return
@@ -279,7 +315,7 @@ func (h *Handler) clearCart(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *Handler) writeCart(w http.ResponseWriter, r *http.Request, items []order.StockItem) {
+func (h *gatewayHandler) writeCart(w http.ResponseWriter, r *http.Request, items []order.CartItem) {
 	ids := make([]int64, 0, len(items))
 	for _, item := range items {
 		ids = append(ids, item.ProductID)

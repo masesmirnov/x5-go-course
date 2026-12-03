@@ -5,6 +5,7 @@ package postgres_test
 import (
 	"context"
 	"encoding/json"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,6 +179,54 @@ func TestOutbox_OrderTakesOverScheduledRelease(t *testing.T) {
 	})
 }
 
+func TestOutbox_OrderTurnsItsReleaseIntoACartRemoval(t *testing.T) {
+	orders, messages := newOutbox(t)
+	ctx := context.Background()
+	fromCart, err := order.New(1, []order.Item{
+		{ProductID: 3, Name: "Молоко 3,2%", Quantity: 2, Price: 8990},
+		{ProductID: 8, Name: "Хлеб бородинский", Quantity: 1, Price: 5490},
+	}, time.Now().UTC().Truncate(time.Microsecond))
+	require.NoError(t, err)
+	fromCart.ReservationID = uuid.NewString()
+	fromCart.FromCart = []order.CartItem{
+		{ProductID: 3, Quantity: 2, UpdatedAt: time.Date(2026, 12, 3, 10, 0, 0, 123456000, time.UTC)},
+		{ProductID: 8, Quantity: 1, UpdatedAt: time.Date(2026, 12, 3, 10, 1, 0, 0, time.UTC)},
+	}
+	require.NoError(t, orders.ScheduleRelease(ctx, fromCart.ReservationID, time.Hour))
+
+	created, err := orders.Create(ctx, fromCart)
+	require.NoError(t, err)
+
+	assert.Empty(t, queued(t, outbox.KindReleaseReservation))
+	assert.Equal(t, []string{"1"}, queued(t, outbox.KindRemoveFromCart))
+	bought, err := orders.BoughtCartItems(ctx, created.CustomerID)
+	require.NoError(t, err)
+	require.Len(t, bought, 2)
+	assert.True(t, bought[0].SameRow(fromCart.FromCart[0]))
+	assert.True(t, bought[1].SameRow(fromCart.FromCart[1]))
+	another, err := orders.BoughtCartItems(ctx, 2)
+	require.NoError(t, err)
+	assert.Empty(t, another)
+
+	_, due, err := claimOne(ctx, messages)
+	require.NoError(t, err)
+	require.True(t, due, "the event of the new order is due at once")
+	_, due, err = claimOne(ctx, messages)
+	require.NoError(t, err)
+	assert.False(t, due, "the removal waits for the time the release was scheduled for")
+
+	_, err = pool.Exec(ctx, `UPDATE outbox SET available_at = now() WHERE kind = $1`, outbox.KindRemoveFromCart)
+	require.NoError(t, err)
+	removal, due, err := claimOne(ctx, messages)
+	require.NoError(t, err)
+	require.True(t, due)
+	var stored order.CartRemoval
+	require.NoError(t, json.Unmarshal(removal.Payload, &stored))
+	assert.Equal(t, created.CustomerID, stored.CustomerID)
+	require.Len(t, stored.Items, 2)
+	assert.True(t, stored.Items[0].SameRow(fromCart.FromCart[0]))
+}
+
 func TestOutbox_DropRelease(t *testing.T) {
 	orders, messages := newOutbox(t)
 	ctx := context.Background()
@@ -296,12 +345,13 @@ func TestOutbox_ConcurrentWorkersKeepTheOrderOfEvents(t *testing.T) {
 	var mu sync.Mutex
 	versions := map[int64][]int{}
 	var delivered atomic.Int32
+	deadline := time.Now().Add(10 * time.Second)
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for delivered.Load() < total*3 {
+			for delivered.Load() < total*3 && time.Now().Before(deadline) {
 				batch, err := messages.Claim(ctx, 5)
 				if !assert.NoError(t, err) {
 					return
@@ -320,6 +370,7 @@ func TestOutbox_ConcurrentWorkersKeepTheOrderOfEvents(t *testing.T) {
 	}
 	wg.Wait()
 
+	require.EqualValues(t, total*3, delivered.Load(), "the workers did not deliver every event in time")
 	require.Len(t, versions, total)
 	for id, seen := range versions {
 		assert.Equal(t, []int{1, 2, 3}, seen, "events of order %d", id)
@@ -474,7 +525,15 @@ func TestOutbox_Metrics(t *testing.T) {
 		outbox_messages{kind="release_reservation",state="due"} 0
 		outbox_messages{kind="release_reservation",state="retrying"} 1
 		outbox_messages{kind="release_reservation",state="scheduled"} 1
-	`), "outbox_messages"))
+		outbox_messages{kind="remove_from_cart",state="due"} 0
+		outbox_messages{kind="remove_from_cart",state="retrying"} 0
+		outbox_messages{kind="remove_from_cart",state="scheduled"} 0
+		# HELP outbox_max_attempts The largest number of delivery attempts among messages of the kind, zero for an empty queue.
+		# TYPE outbox_max_attempts gauge
+		outbox_max_attempts{kind="order_event"} 0
+		outbox_max_attempts{kind="release_reservation"} 1
+		outbox_max_attempts{kind="remove_from_cart"} 0
+	`), "outbox_messages", "outbox_max_attempts"))
 
 	_, err = pool.Exec(ctx, `UPDATE outbox SET available_at = now() - interval '90 seconds' WHERE kind = $1`, outbox.KindOrderEvent)
 	require.NoError(t, err)
@@ -501,24 +560,30 @@ func TestOutbox_OrderAndReleaseNeverBothHappen(t *testing.T) {
 	orders, messages := newOutbox(t)
 	ctx := context.Background()
 
-	for range 30 {
+	outcomes := map[bool]int{}
+	for range 100 {
 		reserved := reservedOrder(t)
 		require.NoError(t, orders.ScheduleRelease(ctx, reserved.ReservationID, 0))
 
 		var createErr error
 		var released bool
+		start := make(chan struct{})
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
+			<-start
 			_, createErr = orders.Create(ctx, reserved)
 		}()
 		go func() {
 			defer wg.Done()
+			<-start
+			time.Sleep(time.Duration(rand.IntN(3000)) * time.Microsecond)
 			message, found, err := claimOne(ctx, messages)
 			assert.NoError(t, err)
 			released = found && message.Kind == outbox.KindReleaseReservation
 		}()
+		close(start)
 		wg.Wait()
 
 		if released {
@@ -526,7 +591,11 @@ func TestOutbox_OrderAndReleaseNeverBothHappen(t *testing.T) {
 		} else {
 			require.NoError(t, createErr)
 		}
+		outcomes[released]++
 		_, err := pool.Exec(ctx, `DELETE FROM outbox`)
 		require.NoError(t, err)
 	}
+
+	assert.Positive(t, outcomes[true], "the release never won the race")
+	assert.Positive(t, outcomes[false], "the order never won the race")
 }

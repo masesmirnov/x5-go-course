@@ -2,22 +2,30 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
 )
 
-const statusUpdateAttempts = 3
+const (
+	statusUpdateAttempts = 3
+	cleanupTimeout       = 3 * time.Second
+)
 
-// Cart gives access to the customer's cart kept by the cart service.
+// Cart gives access to the customer's cart kept by the cart service. Remove
+// takes out only the rows that have not changed since they were read, so it
+// is safe to repeat.
 type Cart interface {
-	Items(ctx context.Context, userID int64) ([]order.StockItem, error)
-	Clear(ctx context.Context, userID int64) error
+	Items(ctx context.Context, userID int64) ([]order.CartItem, error)
+	Remove(ctx context.Context, userID int64, items []order.CartItem) error
 }
 
 // Stock reserves products in the catalog service. Reserve returns order items
@@ -36,6 +44,16 @@ type Checkout struct {
 	Logger         *slog.Logger
 }
 
+// RemoveFromCart delivers a stored cart removal: it takes the rows an order
+// was made from out of the cart.
+func (c *Checkout) RemoveFromCart(ctx context.Context, payload []byte) error {
+	var removal order.CartRemoval
+	if err := json.Unmarshal(payload, &removal); err != nil {
+		return fmt.Errorf("decode cart removal: %w", err)
+	}
+	return c.Cart.Remove(ctx, removal.CustomerID, removal.Items)
+}
+
 type OrderService struct {
 	repository order.Repository
 	checkout   *Checkout
@@ -51,7 +69,11 @@ func (s *OrderService) Create(ctx context.Context, actor order.Actor, input orde
 		return found, err
 	}
 
-	fresh, err := order.New(actor.UserID, input.Items, now())
+	items := make([]order.Item, 0, len(input.Items))
+	for _, item := range input.Items {
+		items = append(items, order.Item{Name: item.Name, Quantity: item.Quantity, Price: item.Price})
+	}
+	fresh, err := order.New(actor.UserID, items, now())
 	if err != nil {
 		return order.Order{}, err
 	}
@@ -70,12 +92,29 @@ func (s *OrderService) Checkout(ctx context.Context, actor order.Actor, idempote
 		return found, err
 	}
 
-	wanted, err := s.checkout.Cart.Items(ctx, actor.UserID)
+	inCart, err := s.checkout.Cart.Items(ctx, actor.UserID)
 	if err != nil {
 		return order.Order{}, fmt.Errorf("get cart: %w", err)
 	}
-	if len(wanted) == 0 {
-		return order.Order{}, order.ErrEmptyCart
+	if len(inCart) == 0 {
+		return s.emptyCart(ctx, actor, idempotencyKey)
+	}
+	bought, err := s.repository.BoughtCartItems(ctx, actor.UserID)
+	if err != nil {
+		return order.Order{}, fmt.Errorf("find bought cart items: %w", err)
+	}
+	fromCart := slices.DeleteFunc(inCart, func(item order.CartItem) bool {
+		return slices.ContainsFunc(bought, item.SameRow)
+	})
+	if len(fromCart) == 0 {
+		return s.emptyCart(ctx, actor, idempotencyKey)
+	}
+	if len(fromCart) > order.MaxItems {
+		return order.Order{}, fmt.Errorf("%w: order must contain at most %d items", order.ErrInvalidOrder, order.MaxItems)
+	}
+	wanted := make([]order.StockItem, 0, len(fromCart))
+	for _, item := range fromCart {
+		wanted = append(wanted, order.StockItem{ProductID: item.ProductID, Quantity: item.Quantity})
 	}
 
 	generated, err := uuid.NewV7()
@@ -101,18 +140,14 @@ func (s *OrderService) Checkout(ctx context.Context, actor order.Actor, idempote
 	}
 	fresh.IdempotencyKey = idempotencyKey
 	fresh.ReservationID = reservationID
+	fresh.FromCart = fromCart
 
 	saved, created, err := s.save(ctx, fresh)
 	if err != nil || !created {
 		return saved, err
 	}
 
-	if err := s.checkout.Cart.Clear(ctx, actor.UserID); err != nil {
-		s.checkout.Logger.WarnContext(ctx, "cart was not cleared after checkout",
-			slog.Int64("order_id", saved.ID),
-			slog.String("error", err.Error()),
-		)
-	}
+	s.removeFromCart(ctx, saved)
 	return saved, nil
 }
 
@@ -121,7 +156,7 @@ func (s *OrderService) GetByID(ctx context.Context, actor order.Actor, id int64)
 	if err != nil {
 		return order.Order{}, fmt.Errorf("get order %d: %w", id, err)
 	}
-	if !actor.CanSee(found) {
+	if !actor.CanSee(&found) {
 		return order.Order{}, fmt.Errorf("get order %d: %w", id, order.ErrOrderNotFound)
 	}
 	return found, nil
@@ -156,7 +191,7 @@ func (s *OrderService) UpdateStatus(ctx context.Context, actor order.Actor, id i
 		return order.Order{}, fmt.Errorf("%w: only an operator can change the order status", order.ErrForbidden)
 	}
 
-	for attempt := 0; attempt < statusUpdateAttempts; attempt++ {
+	for range statusUpdateAttempts {
 		current, err := s.repository.GetByID(ctx, id)
 		if err != nil {
 			return order.Order{}, fmt.Errorf("get order %d: %w", id, err)
@@ -186,52 +221,69 @@ func (s *OrderService) History(ctx context.Context, actor order.Actor, id int64)
 	return found.History, nil
 }
 
-// findByKey returns the order already created for this idempotency key.
-func (s *OrderService) findByKey(ctx context.Context, actor order.Actor, key string) (order.Order, bool, error) {
+func (s *OrderService) findByKey(ctx context.Context, actor order.Actor, key string) (found order.Order, replayed bool, err error) {
 	if key == "" {
 		return order.Order{}, false, nil
 	}
 	if len(key) > order.MaxIdempotencyKeyLength {
-		return order.Order{}, false, fmt.Errorf("%w: at most %d characters", order.ErrInvalidIdempotencyKey, order.MaxIdempotencyKeyLength)
+		return order.Order{}, false, fmt.Errorf("%w: at most %d bytes", order.ErrInvalidIdempotencyKey, order.MaxIdempotencyKeyLength)
+	}
+	if !utf8.ValidString(key) {
+		return order.Order{}, false, fmt.Errorf("%w: must be valid UTF-8", order.ErrInvalidIdempotencyKey)
 	}
 
-	found, err := s.repository.GetByIdempotencyKey(ctx, actor.UserID, key)
+	stored, err := s.repository.GetByIdempotencyKey(ctx, actor.UserID, key)
 	if errors.Is(err, order.ErrOrderNotFound) {
 		return order.Order{}, false, nil
 	}
 	if err != nil {
 		return order.Order{}, false, fmt.Errorf("find order by idempotency key: %w", err)
 	}
-	return found, true, nil
+	return stored, true, nil
 }
 
-// save stores a new order. When a concurrent request with the same
-// idempotency key wins, it returns that order and created is false.
+func (s *OrderService) emptyCart(ctx context.Context, actor order.Actor, key string) (order.Order, error) {
+	found, replayed, err := s.findByKey(ctx, actor, key)
+	if err != nil || replayed {
+		return found, err
+	}
+	return order.Order{}, order.ErrEmptyCart
+}
+
 func (s *OrderService) save(ctx context.Context, fresh order.Order) (saved order.Order, created bool, err error) {
-	saved, err = s.repository.Create(ctx, fresh)
+	stored, err := s.repository.Create(ctx, fresh)
 	if errors.Is(err, order.ErrDuplicateRequest) {
-		saved, err = s.repository.GetByIdempotencyKey(ctx, fresh.CustomerID, fresh.IdempotencyKey)
+		existing, err := s.repository.GetByIdempotencyKey(ctx, fresh.CustomerID, fresh.IdempotencyKey)
 		if err != nil {
 			return order.Order{}, false, fmt.Errorf("find order by idempotency key: %w", err)
 		}
-		return saved, false, nil
+		return existing, false, nil
 	}
 	if err != nil {
 		return order.Order{}, false, fmt.Errorf("create order: %w", err)
 	}
-	return saved, true, nil
+	return stored, true, nil
 }
 
-// dropRelease forgets the scheduled release of a reservation that the catalog
-// refused to make. The request context may already be cancelled, so the call
-// gets its own short deadline.
 func (s *OrderService) dropRelease(ctx context.Context, reservationID string) {
-	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 
 	if err := s.repository.DropRelease(dropCtx, reservationID); err != nil {
 		s.checkout.Logger.WarnContext(ctx, "scheduled release was not dropped",
 			slog.String("reservation_id", reservationID),
+			slog.String("error", err.Error()),
+		)
+	}
+}
+
+func (s *OrderService) removeFromCart(ctx context.Context, saved order.Order) {
+	removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+
+	if err := s.checkout.Cart.Remove(removeCtx, saved.CustomerID, saved.FromCart); err != nil {
+		s.checkout.Logger.WarnContext(ctx, "bought items are still in the cart and will be removed later",
+			slog.Int64("order_id", saved.ID),
 			slog.String("error", err.Error()),
 		)
 	}

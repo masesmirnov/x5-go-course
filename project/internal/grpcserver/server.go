@@ -31,12 +31,9 @@ const (
 	maxConnectionAgeGrace = 30 * time.Second
 )
 
-// New builds a server with the interceptors every service needs.
-//
-// A connection lives for a few minutes at most, then the server asks the
-// client to reconnect. On reconnect the client looks the address up again, so
-// it finds new copies of the service and leaves an address that now belongs
-// to somebody else.
+// New builds a server that logs, measures and traces every call, turns
+// panics and domain errors into status codes and asks clients to reconnect
+// every few minutes.
 func New(logger *slog.Logger, metrics prometheus.Registerer) *grpc.Server {
 	return grpc.NewServer(
 		grpc.KeepaliveParams(keepalive.ServerParameters{
@@ -56,17 +53,21 @@ func New(logger *slog.Logger, metrics prometheus.Registerer) *grpc.Server {
 // EnableHealth registers the health service. It reports the server as a whole
 // and every service registered before the call by name, so a client that has
 // reached the wrong server learns it from the answer about its own service.
-func EnableHealth(server *grpc.Server) {
+// The returned health server is passed to Serve.
+func EnableHealth(server *grpc.Server) *health.Server {
 	checks := health.NewServer()
 	for service := range server.GetServiceInfo() {
 		checks.SetServingStatus(service, healthv1.HealthCheckResponse_SERVING)
 	}
 	healthv1.RegisterHealthServer(server, checks)
+	return checks
 }
 
-// Serve runs the server until ctx is cancelled, then lets active calls finish
-// within the timeout and stops.
-func Serve(ctx context.Context, server *grpc.Server, address string, shutdownTimeout time.Duration, logger *slog.Logger) error {
+// Serve runs the server until ctx is cancelled. Then it reports every service
+// as not serving, so clients stop sending new calls, lets active calls finish
+// within the timeout and stops. Calls still running after the timeout are
+// interrupted and Serve returns an error.
+func Serve(ctx context.Context, server *grpc.Server, checks *health.Server, address string, shutdownTimeout time.Duration, logger *slog.Logger) error {
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", address, err)
@@ -85,6 +86,7 @@ func Serve(ctx context.Context, server *grpc.Server, address string, shutdownTim
 		logger.Info("shutdown signal received, waiting for active calls")
 	}
 
+	checks.Shutdown()
 	stopped := make(chan struct{})
 	go func() {
 		server.GracefulStop()
@@ -94,11 +96,11 @@ func Serve(ctx context.Context, server *grpc.Server, address string, shutdownTim
 	select {
 	case <-stopped:
 		logger.Info("gRPC server stopped, all active calls completed")
+		return nil
 	case <-time.After(shutdownTimeout):
 		server.Stop()
-		logger.Warn("gRPC server stopped by timeout, active calls were interrupted")
+		return fmt.Errorf("shutdown gRPC server: %w", context.DeadlineExceeded)
 	}
-	return nil
 }
 
 func loggingInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
@@ -120,7 +122,7 @@ func loggingInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 		logger.Log(ctx, level, "call completed",
 			slog.String("method", info.FullMethod),
 			slog.String("code", status.Code(err).String()),
-			slog.String("duration", time.Since(start).String()),
+			slog.Int64("duration_ms", time.Since(start).Milliseconds()),
 			slog.String("request_id", id),
 		)
 		return response, err
@@ -135,6 +137,7 @@ func recoveryInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 					slog.Any("panic", recovered),
 					slog.String("stack", string(debug.Stack())),
 					slog.String("method", info.FullMethod),
+					slog.String("request_id", requestid.FromContext(ctx)),
 				)
 				err = status.Error(codes.Internal, "internal error")
 			}
@@ -171,6 +174,7 @@ func errorInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 			logger.ErrorContext(ctx, "call failed",
 				slog.String("method", info.FullMethod),
 				slog.String("error", err.Error()),
+				slog.String("request_id", requestid.FromContext(ctx)),
 			)
 			return nil, status.Error(codes.Internal, "internal error")
 		}

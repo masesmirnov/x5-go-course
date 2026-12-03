@@ -2,7 +2,10 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"strconv"
 
@@ -27,11 +30,13 @@ const (
 //	@Param	Idempotency-Key	header	string	false	"Ключ запроса: повтор с тем же ключом вернёт уже созданный заказ"
 //	@Success		201		{object}	order.Order
 //	@Failure		400		{object}	ErrorResponse	"Некорректный JSON или невалидные данные"
+//	@Failure		413		{object}	ErrorResponse	"Тело запроса больше 1 МБ"
 //	@Failure		500		{object}	ErrorResponse
+//	@Failure		504		{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Security		BearerAuth
 //	@Failure		401	{object}	ErrorResponse	"Нет токена, он повреждён или просрочен"
 //	@Router			/api/v1/orders [post]
-func (h *Handler) createOrder(w http.ResponseWriter, r *http.Request) {
+func (h *ordersHandler) createOrder(w http.ResponseWriter, r *http.Request) {
 	var input order.CreateOrderInput
 	if err := decodeJSON(w, r, &input); err != nil {
 		h.writeError(w, r, err)
@@ -44,29 +49,32 @@ func (h *Handler) createOrder(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, err)
 		return
 	}
+	w.Header().Set("Location", fmt.Sprintf("/api/v1/orders/%d", created.ID))
 	writeJSON(w, http.StatusCreated, created)
 }
 
 // checkoutOrder godoc
 //
 //	@Summary		Оформить заказ из корзины
-//	@Description	Берёт корзину покупателя, резервирует товары в каталоге, создаёт заказ с названиями и ценами на момент резерва и очищает корзину.
+//	@Description	Берёт корзину покупателя, резервирует товары в каталоге, создаёт заказ с названиями и ценами на момент резерва и убирает купленное из корзины.
 //	@Tags			orders
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param	Idempotency-Key	header	string	false	"Ключ запроса: повтор с тем же ключом вернёт уже созданный заказ"
 //	@Success		201	{object}	order.Order
-//	@Failure		400	{object}	ErrorResponse	"Корзина пуста"
+//	@Failure		400	{object}	ErrorResponse	"Корзина пуста или Idempotency-Key длиннее 128 символов"
 //	@Failure		401	{object}	ErrorResponse	"Нет токена, он повреждён или просрочен"
 //	@Failure		409	{object}	ErrorResponse	"Товара не хватает, он снят с продажи или оформление шло дольше срока резерва"
 //	@Failure		503	{object}	ErrorResponse	"Каталог или корзина недоступны"
+//	@Failure		504	{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Router			/api/v1/orders/checkout [post]
-func (h *Handler) checkoutOrder(w http.ResponseWriter, r *http.Request) {
+func (h *ordersHandler) checkoutOrder(w http.ResponseWriter, r *http.Request) {
 	created, err := h.orders.Checkout(r.Context(), actorFrom(r.Context()), r.Header.Get(idempotencyKeyHeader))
 	if err != nil {
 		h.writeError(w, r, err)
 		return
 	}
+	w.Header().Set("Location", fmt.Sprintf("/api/v1/orders/%d", created.ID))
 	writeJSON(w, http.StatusCreated, created)
 }
 
@@ -83,10 +91,11 @@ func (h *Handler) checkoutOrder(w http.ResponseWriter, r *http.Request) {
 //	@Success		200		{array}		order.Order
 //	@Failure		400		{object}	ErrorResponse	"Некорректные параметры списка"
 //	@Failure		500		{object}	ErrorResponse
+//	@Failure		504		{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Security		BearerAuth
 //	@Failure		401	{object}	ErrorResponse	"Нет токена, он повреждён или просрочен"
 //	@Router			/api/v1/orders [get]
-func (h *Handler) listOrders(w http.ResponseWriter, r *http.Request) {
+func (h *ordersHandler) listOrders(w http.ResponseWriter, r *http.Request) {
 	filter, err := listFilter(r)
 	if err != nil {
 		h.writeError(w, r, err)
@@ -111,10 +120,11 @@ func (h *Handler) listOrders(w http.ResponseWriter, r *http.Request) {
 //	@Failure	400	{object}	ErrorResponse	"Некорректный идентификатор"
 //	@Failure	404	{object}	ErrorResponse	"Заказ не найден"
 //	@Failure	500	{object}	ErrorResponse
+//	@Failure	504	{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Security	BearerAuth
 //	@Failure	401	{object}	ErrorResponse	"Нет токена, он повреждён или просрочен"
 //	@Router		/api/v1/orders/{id} [get]
-func (h *Handler) getOrder(w http.ResponseWriter, r *http.Request) {
+func (h *ordersHandler) getOrder(w http.ResponseWriter, r *http.Request) {
 	id, err := orderID(r)
 	if err != nil {
 		h.writeError(w, r, err)
@@ -141,13 +151,15 @@ func (h *Handler) getOrder(w http.ResponseWriter, r *http.Request) {
 //	@Success		200		{object}	order.Order
 //	@Failure		400		{object}	ErrorResponse	"Некорректный JSON, идентификатор или статус"
 //	@Failure		404		{object}	ErrorResponse	"Заказ не найден"
-//	@Failure		409		{object}	ErrorResponse	"Недопустимый переход статуса"
+//	@Failure		409		{object}	ErrorResponse	"Недопустимый переход статуса или заказ одновременно меняет другой запрос"
+//	@Failure		413		{object}	ErrorResponse	"Тело запроса больше 1 МБ"
 //	@Failure		500		{object}	ErrorResponse
+//	@Failure		504		{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Security		BearerAuth
 //	@Failure		401	{object}	ErrorResponse	"Нет токена, он повреждён или просрочен"
 //	@Failure		403	{object}	ErrorResponse	"Статус меняет только оператор"
 //	@Router			/api/v1/orders/{id}/status [patch]
-func (h *Handler) updateOrderStatus(w http.ResponseWriter, r *http.Request) {
+func (h *ordersHandler) updateOrderStatus(w http.ResponseWriter, r *http.Request) {
 	id, err := orderID(r)
 	if err != nil {
 		h.writeError(w, r, err)
@@ -178,10 +190,11 @@ func (h *Handler) updateOrderStatus(w http.ResponseWriter, r *http.Request) {
 //	@Failure	400	{object}	ErrorResponse	"Некорректный идентификатор"
 //	@Failure	404	{object}	ErrorResponse	"Заказ не найден"
 //	@Failure	500	{object}	ErrorResponse
+//	@Failure	504	{object}	ErrorResponse	"Запрос не уложился в срок"
 //	@Security	BearerAuth
 //	@Failure	401	{object}	ErrorResponse	"Нет токена, он повреждён или просрочен"
 //	@Router		/api/v1/orders/{id}/history [get]
-func (h *Handler) orderHistory(w http.ResponseWriter, r *http.Request) {
+func (h *ordersHandler) orderHistory(w http.ResponseWriter, r *http.Request) {
 	id, err := orderID(r)
 	if err != nil {
 		h.writeError(w, r, err)
@@ -217,32 +230,42 @@ func listFilter(r *http.Request) (order.ListFilter, error) {
 	}
 
 	var err error
-	if filter.Limit, err = positiveInt(query.Get("limit"), 1); err != nil {
-		return order.ListFilter{}, fmt.Errorf("%w: limit must be between 1 and %d", order.ErrInvalidFilter, order.MaxListLimit)
-	}
-	if filter.Offset, err = positiveInt(query.Get("offset"), 0); err != nil {
-		return order.ListFilter{}, fmt.Errorf("%w: offset must not be negative", order.ErrInvalidFilter)
+	if filter.Limit, filter.Offset, err = pageFromQuery(r, order.MaxListLimit); err != nil {
+		return order.ListFilter{}, err
 	}
 	return filter, nil
 }
 
-func positiveInt(raw string, minimum int) (int, error) {
-	if raw == "" {
-		return 0, nil
+func pageFromQuery(r *http.Request, maxLimit int) (limit, offset int, err error) {
+	query := r.URL.Query()
+	if raw := query.Get("limit"); raw != "" {
+		limit, err = strconv.Atoi(raw)
+		if err != nil || limit < 1 || limit > maxLimit {
+			return 0, 0, fmt.Errorf("%w: limit must be between 1 and %d", order.ErrInvalidFilter, maxLimit)
+		}
 	}
-	value, err := strconv.Atoi(raw)
-	if err != nil || value < minimum {
-		return 0, order.ErrInvalidFilter
+	if raw := query.Get("offset"); raw != "" {
+		offset, err = strconv.Atoi(raw)
+		if err != nil || offset < 0 || offset > math.MaxInt32 {
+			return 0, 0, fmt.Errorf("%w: offset must be between 0 and %d", order.ErrInvalidFilter, math.MaxInt32)
+		}
 	}
-	return value, nil
+	return limit, offset, nil
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
-		return errInvalidJSON
+	decoder := json.NewDecoder(r.Body)
+	err := decoder.Decode(dst)
+	if err == nil {
+		if err = decoder.Decode(&struct{}{}); errors.Is(err, io.EOF) {
+			return nil
+		}
 	}
-	return nil
+	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+		return errBodyTooLarge
+	}
+	return errInvalidJSON
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

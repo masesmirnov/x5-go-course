@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -12,7 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-var latencyBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
+var latencyBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
 
 type httpMetrics struct {
 	requests *prometheus.CounterVec
@@ -35,10 +36,6 @@ func newHTTPMetrics(registry prometheus.Registerer) *httpMetrics {
 	return metrics
 }
 
-// middleware counts a request under the route pattern, not under the path:
-// /api/v1/orders/{id} stays one series however many orders there are. The
-// span of the request gets the same name, and the duration keeps the trace id
-// as an exemplar: a slow point on a chart leads to the trace of that request.
 func (m *httpMetrics) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -57,17 +54,17 @@ func (m *httpMetrics) middleware(next http.Handler) http.Handler {
 
 		elapsed := time.Since(start).Seconds()
 		duration := m.duration.WithLabelValues(method, route)
-		if span := trace.SpanContextFromContext(r.Context()); span.IsSampled() {
-			duration.(prometheus.ExemplarObserver).ObserveWithExemplar(elapsed, prometheus.Labels{"trace_id": span.TraceID().String()})
+		exemplar, ok := duration.(prometheus.ExemplarObserver)
+		if span := trace.SpanContextFromContext(r.Context()); ok && span.IsSampled() {
+			exemplar.ObserveWithExemplar(elapsed, prometheus.Labels{"trace_id": span.TraceID().String()})
 		} else {
 			duration.Observe(elapsed)
 		}
 	})
 }
 
-// tracingMiddleware starts a span for every API request. Probes arrive every
-// few seconds and say nothing about customers, pages are static files, and
-// the event feed stays open for as long as the operator watches it.
+var numericSegment = regexp.MustCompile(`/\d+`)
+
 func tracingMiddleware() func(http.Handler) http.Handler {
 	return otelhttp.NewMiddleware("http",
 		otelhttp.WithFilter(func(r *http.Request) bool {
@@ -80,9 +77,16 @@ func tracingMiddleware() func(http.Handler) http.Handler {
 			return true
 		}),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-			return methodLabel(r.Method) + " " + r.URL.Path
+			return methodLabel(r.Method) + " " + unroutedPath(r.URL.Path)
 		}),
 	)
+}
+
+func unroutedPath(path string) string {
+	if !strings.HasPrefix(path, "/api/v1/") {
+		return "other"
+	}
+	return numericSegment.ReplaceAllString(path, "/{id}")
 }
 
 func methodLabel(method string) string {

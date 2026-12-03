@@ -21,10 +21,6 @@ func RegisterPoolMetrics(registry prometheus.Registerer, pool *pgxpool.Pool) {
 			Name: "db_pool_acquired_connections",
 			Help: "Connections that queries hold right now.",
 		}, func() float64 { return float64(pool.Stat().AcquiredConns()) }),
-		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-			Name: "db_pool_idle_connections",
-			Help: "Open connections that nobody uses right now.",
-		}, func() float64 { return float64(pool.Stat().IdleConns()) }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "db_pool_waited_acquires_total",
 			Help: "Acquires that had to wait because every connection was busy.",
@@ -45,6 +41,9 @@ var (
 	outboxOldestDue = prometheus.NewDesc("outbox_oldest_due_message_age_seconds",
 		"How long the oldest due message has been waiting for the worker.",
 		[]string{"kind"}, nil)
+	outboxMaxAttempts = prometheus.NewDesc("outbox_max_attempts",
+		"The largest number of delivery attempts among messages of the kind, zero for an empty queue.",
+		[]string{"kind"}, nil)
 )
 
 type outboxCollector struct {
@@ -60,15 +59,17 @@ func RegisterOutboxMetrics(registry prometheus.Registerer, pool *pgxpool.Pool) {
 func (c outboxCollector) Describe(descriptions chan<- *prometheus.Desc) {
 	descriptions <- outboxMessages
 	descriptions <- outboxOldestDue
+	descriptions <- outboxMaxAttempts
 }
 
 func (c outboxCollector) Collect(metrics chan<- prometheus.Metric) {
 	type queue struct {
-		scheduled, due, retrying int64
-		oldestDue                float64
+		scheduled, due, retrying, maxAttempts int64
+		oldestDue                             float64
 	}
 	queues := map[string]queue{
 		outbox.KindReleaseReservation: {},
+		outbox.KindRemoveFromCart:     {},
 		outbox.KindOrderEvent:         {},
 	}
 
@@ -80,7 +81,8 @@ func (c outboxCollector) Collect(metrics chan<- prometheus.Metric) {
 		        count(*) FILTER (WHERE attempts = 0 AND available_at > now()),
 		        count(*) FILTER (WHERE attempts = 0 AND available_at <= now()),
 		        count(*) FILTER (WHERE attempts > 0),
-		        COALESCE(extract(epoch FROM now() - min(available_at) FILTER (WHERE attempts = 0 AND available_at <= now())), 0)::float8
+		        COALESCE(extract(epoch FROM now() - min(available_at) FILTER (WHERE attempts = 0 AND available_at <= now())), 0)::float8,
+		        max(attempts)
 		 FROM outbox
 		 GROUP BY kind`,
 	)
@@ -93,7 +95,7 @@ func (c outboxCollector) Collect(metrics chan<- prometheus.Metric) {
 	for rows.Next() {
 		var kind string
 		var found queue
-		if err := rows.Scan(&kind, &found.scheduled, &found.due, &found.retrying, &found.oldestDue); err != nil {
+		if err := rows.Scan(&kind, &found.scheduled, &found.due, &found.retrying, &found.oldestDue, &found.maxAttempts); err != nil {
 			metrics <- prometheus.NewInvalidMetric(outboxMessages, err)
 			return
 		}
@@ -109,5 +111,6 @@ func (c outboxCollector) Collect(metrics chan<- prometheus.Metric) {
 		metrics <- prometheus.MustNewConstMetric(outboxMessages, prometheus.GaugeValue, float64(found.due), kind, "due")
 		metrics <- prometheus.MustNewConstMetric(outboxMessages, prometheus.GaugeValue, float64(found.retrying), kind, "retrying")
 		metrics <- prometheus.MustNewConstMetric(outboxOldestDue, prometheus.GaugeValue, found.oldestDue, kind)
+		metrics <- prometheus.MustNewConstMetric(outboxMaxAttempts, prometheus.GaugeValue, float64(found.maxAttempts), kind)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type Status string
@@ -46,12 +48,43 @@ type StockItem struct {
 	Quantity  int
 }
 
+// CartItem is a row of the customer's cart. UpdatedAt tells the row apart
+// from the same product put into the cart again later.
+type CartItem struct {
+	ProductID int64     `json:"product_id"`
+	Quantity  int       `json:"quantity"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (i CartItem) SameRow(other CartItem) bool {
+	return i.ProductID == other.ProductID && i.UpdatedAt.Equal(other.UpdatedAt)
+}
+
+// CartRemoval names the cart rows that became an order and must leave the
+// cart.
+type CartRemoval struct {
+	CustomerID int64      `json:"customer_id"`
+	Items      []CartItem `json:"items"`
+}
+
+const (
+	MaxItems          = 100
+	MaxItemNameLength = 200
+	MaxItemQuantity   = math.MaxInt32
+)
+
 func (i Item) Validate() error {
 	if strings.TrimSpace(i.Name) == "" {
 		return fmt.Errorf("%w: item name is required", ErrInvalidOrder)
 	}
-	if i.Quantity <= 0 {
-		return fmt.Errorf("%w: quantity of %q must be greater than zero", ErrInvalidOrder, i.Name)
+	if utf8.RuneCountInString(i.Name) > MaxItemNameLength {
+		return fmt.Errorf("%w: item name must be at most %d characters long", ErrInvalidOrder, MaxItemNameLength)
+	}
+	if !utf8.ValidString(i.Name) || strings.ContainsFunc(i.Name, unicode.IsControl) {
+		return fmt.Errorf("%w: item name must be valid UTF-8 text without control characters", ErrInvalidOrder)
+	}
+	if i.Quantity <= 0 || i.Quantity > MaxItemQuantity {
+		return fmt.Errorf("%w: quantity of %q must be between 1 and %d", ErrInvalidOrder, i.Name, MaxItemQuantity)
 	}
 	if i.Price <= 0 {
 		return fmt.Errorf("%w: price of %q must be greater than zero", ErrInvalidOrder, i.Name)
@@ -74,13 +107,25 @@ type Order struct {
 	History    []StatusChange `json:"-"`
 	Version    int            `json:"-"`
 
-	IdempotencyKey string `json:"-"`
-	ReservationID  string `json:"-"`
+	IdempotencyKey string     `json:"-"`
+	ReservationID  string     `json:"-"`
+	FromCart       []CartItem `json:"-"`
+}
+
+// CartRemoval names the cart rows the order was made from.
+func (o *Order) CartRemoval() CartRemoval {
+	return CartRemoval{CustomerID: o.CustomerID, Items: o.FromCart}
 }
 
 func New(customerID int64, items []Item, now time.Time) (Order, error) {
+	if customerID <= 0 {
+		return Order{}, fmt.Errorf("%w: customer id must be positive", ErrInvalidOrder)
+	}
 	if len(items) == 0 {
 		return Order{}, fmt.Errorf("%w: order must contain at least one item", ErrInvalidOrder)
+	}
+	if len(items) > MaxItems {
+		return Order{}, fmt.Errorf("%w: order must contain at most %d items", ErrInvalidOrder, MaxItems)
 	}
 
 	var total int64
@@ -120,9 +165,15 @@ func (o *Order) ChangeStatus(next Status, at time.Time) error {
 
 const MaxIdempotencyKeyLength = 128
 
+type NewItem struct {
+	Name     string `json:"name" example:"Keyboard"`
+	Quantity int    `json:"quantity" example:"1"`
+	Price    int64  `json:"price" example:"500000"`
+}
+
 type CreateOrderInput struct {
-	Items          []Item `json:"items"`
-	IdempotencyKey string `json:"-"`
+	Items          []NewItem `json:"items"`
+	IdempotencyKey string    `json:"-"`
 }
 
 type UpdateStatusInput struct {
@@ -147,6 +198,6 @@ type Actor struct {
 	Operator bool
 }
 
-func (a Actor) CanSee(o Order) bool {
+func (a Actor) CanSee(o *Order) bool {
 	return a.Operator || o.CustomerID == a.UserID
 }

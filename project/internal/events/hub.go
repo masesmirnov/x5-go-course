@@ -12,16 +12,24 @@ const (
 	rememberedOrders = 100_000
 )
 
-// Hub hands order events to everyone who is watching them right now.
+// Hub hands order events to everyone who is watching them right now. It is a
+// best-effort live feed: the delivery guarantee belongs to the outbox and
+// Kafka, and the orders service keeps the state of an order whether a
+// watcher has seen its events or not.
 //
-// The broker delivers an event at least once, so the hub remembers the last
-// version of every order it has passed on and drops a repeat or an older
-// version. A watcher that reads too slowly misses events instead of holding
-// the others back.
+// The broker delivers an event at least once, so the hub drops a repeat or an
+// older version of an order it has already passed on. It remembers versions
+// of up to 100 000 orders and then forgets them all at once, so a repeat that
+// comes later than that passes as new.
+//
+// Every watcher has a buffer of 64 events, more than a burst of changes
+// normally brings. A watcher whose buffer is full misses events instead of
+// holding the others back.
 type Hub struct {
 	mu          sync.Mutex
 	subscribers map[chan []byte]struct{}
 	versions    map[int64]int
+	closed      bool
 }
 
 func NewHub() *Hub {
@@ -58,17 +66,35 @@ func (h *Hub) Publish(payload []byte) bool {
 	return true
 }
 
-// Subscribe returns a stream of new events and a function that ends it.
+// Subscribe returns a stream of new events and a function that ends it. After
+// Close the stream is ended from the start.
 func (h *Hub) Subscribe() (<-chan []byte, func()) {
 	subscriber := make(chan []byte, subscriberBuffer)
 
 	h.mu.Lock()
-	h.subscribers[subscriber] = struct{}{}
+	if h.closed {
+		close(subscriber)
+	} else {
+		h.subscribers[subscriber] = struct{}{}
+	}
 	h.mu.Unlock()
 
 	return subscriber, func() {
 		h.mu.Lock()
 		delete(h.subscribers, subscriber)
 		h.mu.Unlock()
+	}
+}
+
+// Close ends every stream, so the watchers disconnect and the server that
+// serves them can stop.
+func (h *Hub) Close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.closed = true
+	for subscriber := range h.subscribers {
+		close(subscriber)
+		delete(h.subscribers, subscriber)
 	}
 }
