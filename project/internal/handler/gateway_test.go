@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/masesmirnov/x5-go-course/project/internal/auth"
@@ -53,23 +53,23 @@ func newGateway(t *testing.T) http.Handler {
 
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
-	backend := grpcserver.New(logger)
+	backend := grpcserver.New(logger, prometheus.NewRegistry())
 	products := memory.NewProductRepository(
 		catalog.Product{ID: 1, Name: "Молоко 3,2%", Price: 8990, Stock: 10},
 		catalog.Product{ID: 2, Name: "Шоколад тёмный", Price: 12990, Stock: 3},
 	)
 	catalogv1.RegisterCatalogServiceServer(backend, grpcserver.NewCatalogServer(catalog.NewService(products)))
 	cartv1.RegisterCartServiceServer(backend, grpcserver.NewCartServer(cart.NewService(memory.NewCartRepository())))
+	grpcserver.EnableHealth(backend)
 
 	listener := bufconn.Listen(1 << 20)
 	go func() { _ = backend.Serve(listener) }()
 	t.Cleanup(backend.Stop)
 
-	connection, err := grpc.NewClient("passthrough:///bufnet",
+	connection, err := grpcclient.Dial("passthrough:///bufnet", catalogv1.CatalogService_ServiceDesc.ServiceName,
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return listener.DialContext(ctx)
 		}),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = connection.Close() })
@@ -84,7 +84,7 @@ func newGateway(t *testing.T) http.Handler {
 		outbox.KindOrderEvent: func(context.Context, outbox.Message) error {
 			return nil
 		},
-	}, 5*time.Millisecond, logger)
+	}, 5*time.Millisecond, logger, prometheus.NewRegistry())
 	ctx, stop := context.WithCancel(context.Background())
 	stopped := make(chan struct{})
 	go func() {
@@ -107,6 +107,7 @@ func newGateway(t *testing.T) http.Handler {
 		Tokens:         tokens,
 		Storage:        storage{},
 		Logger:         logger,
+		Metrics:        prometheus.NewRegistry(),
 		RequestTimeout: time.Second,
 	}))
 	t.Cleanup(orders.Close)
@@ -114,12 +115,17 @@ func newGateway(t *testing.T) http.Handler {
 	require.NoError(t, err)
 
 	return handler.NewGatewayRouter(handler.GatewayDependencies{
-		Catalog:        catalogClient,
-		Cart:           cartClient,
-		Tokens:         tokens,
-		Orders:         handler.NewOrdersProxy(ordersURL),
-		Backends:       handler.Pingers{grpcclient.NewHealth(connection), storage{}},
+		Catalog: catalogClient,
+		Cart:    cartClient,
+		Tokens:  tokens,
+		Orders:  handler.NewOrdersProxy(ordersURL),
+		Backends: handler.Pingers{
+			grpcclient.NewHealth(connection, catalogv1.CatalogService_ServiceDesc.ServiceName),
+			grpcclient.NewHealth(connection, cartv1.CartService_ServiceDesc.ServiceName),
+			storage{},
+		},
 		Logger:         logger,
+		Metrics:        prometheus.NewRegistry(),
 		RequestTimeout: time.Second,
 	})
 }

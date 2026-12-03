@@ -13,9 +13,12 @@ import (
 
 	"github.com/masesmirnov/x5-go-course/project/internal/auth"
 	"github.com/masesmirnov/x5-go-course/project/internal/config"
+	cartv1 "github.com/masesmirnov/x5-go-course/project/internal/gen/cart/v1"
+	catalogv1 "github.com/masesmirnov/x5-go-course/project/internal/gen/catalog/v1"
 	"github.com/masesmirnov/x5-go-course/project/internal/grpcclient"
 	"github.com/masesmirnov/x5-go-course/project/internal/handler"
 	"github.com/masesmirnov/x5-go-course/project/internal/httpserver"
+	"github.com/masesmirnov/x5-go-course/project/internal/telemetry"
 )
 
 func main() {
@@ -37,10 +40,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	logger := slog.New(telemetry.TraceLogs(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel})))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	stopTracing, err := telemetry.StartTracing(ctx, "gateway", cfg.OTLPEndpoint, logger)
+	if err != nil {
+		return err
+	}
+	defer stopTracing()
 
 	tokens, err := auth.NewTokenManager(cfg.JWTSecret, time.Hour)
 	if err != nil {
@@ -51,17 +60,20 @@ func run() error {
 		return fmt.Errorf("parse ORDERS_URL: %w", err)
 	}
 
-	catalogConn, err := grpcclient.Dial(cfg.CatalogAddr)
+	catalogConn, err := grpcclient.Dial(cfg.CatalogAddr, catalogv1.CatalogService_ServiceDesc.ServiceName)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = catalogConn.Close() }()
 
-	cartConn, err := grpcclient.Dial(cfg.CartAddr)
+	cartConn, err := grpcclient.Dial(cfg.CartAddr, cartv1.CartService_ServiceDesc.ServiceName)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = cartConn.Close() }()
+
+	metrics := telemetry.NewRegistry()
+	opsStopped := telemetry.StartOps(ctx, cfg.OpsAddr, metrics, logger)
 
 	router := handler.NewGatewayRouter(handler.GatewayDependencies{
 		Catalog: grpcclient.NewCatalog(catalogConn),
@@ -69,18 +81,23 @@ func run() error {
 		Tokens:  tokens,
 		Orders:  handler.NewOrdersProxy(ordersURL),
 		Backends: handler.Pingers{
-			grpcclient.NewHealth(catalogConn),
-			grpcclient.NewHealth(cartConn),
+			grpcclient.NewHealth(catalogConn, catalogv1.CatalogService_ServiceDesc.ServiceName),
+			grpcclient.NewHealth(cartConn, cartv1.CartService_ServiceDesc.ServiceName),
 			httpserver.ReadyEndpoint(ordersURL.JoinPath("ready").String()),
 		},
 		Logger:         logger,
+		Metrics:        metrics,
 		RequestTimeout: cfg.RequestTimeout,
 	})
-	return httpserver.Run(ctx, router, httpserver.Config{
+	err = httpserver.Run(ctx, router, httpserver.Config{
 		Address:         cfg.HTTPAddr,
 		RequestTimeout:  cfg.RequestTimeout,
 		ShutdownTimeout: cfg.ShutdownTimeout,
 	}, logger)
+
+	stop()
+	<-opsStopped
+	return err
 }
 
 func checkReady() error {

@@ -20,6 +20,8 @@ type Database struct {
 type Config struct {
 	Database
 	HTTPAddr         string
+	OpsAddr          string
+	OTLPEndpoint     string
 	RequestTimeout   time.Duration
 	ShutdownTimeout  time.Duration
 	LogLevel         slog.Level
@@ -38,12 +40,16 @@ type Config struct {
 type GRPC struct {
 	Database
 	GRPCAddr        string
+	OpsAddr         string
+	OTLPEndpoint    string
 	ShutdownTimeout time.Duration
 	LogLevel        slog.Level
 }
 
 type Gateway struct {
 	HTTPAddr        string
+	OpsAddr         string
+	OTLPEndpoint    string
 	OrdersURL       string
 	CatalogAddr     string
 	CartAddr        string
@@ -56,6 +62,8 @@ type Gateway struct {
 func Load() (Config, error) {
 	cfg := Config{
 		HTTPAddr:         envOrDefault("HTTP_ADDR", ":8080"),
+		OpsAddr:          envOrDefault("OPS_ADDR", ":9100"),
+		OTLPEndpoint:     os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
 		JWTSecret:        os.Getenv("JWT_SECRET"),
 		OperatorLogin:    os.Getenv("OPERATOR_LOGIN"),
 		OperatorPassword: os.Getenv("OPERATOR_PASSWORD"),
@@ -105,7 +113,11 @@ func Load() (Config, error) {
 }
 
 func LoadGRPC() (GRPC, error) {
-	cfg := GRPC{GRPCAddr: envOrDefault("GRPC_ADDR", ":9090")}
+	cfg := GRPC{
+		GRPCAddr:     envOrDefault("GRPC_ADDR", ":9090"),
+		OpsAddr:      envOrDefault("OPS_ADDR", ":9100"),
+		OTLPEndpoint: os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
+	}
 
 	var err error
 	if cfg.Database, err = loadDatabase(); err != nil {
@@ -122,11 +134,13 @@ func LoadGRPC() (GRPC, error) {
 
 func LoadGateway() (Gateway, error) {
 	cfg := Gateway{
-		HTTPAddr:    envOrDefault("HTTP_ADDR", ":8080"),
-		OrdersURL:   os.Getenv("ORDERS_URL"),
-		CatalogAddr: os.Getenv("CATALOG_GRPC_ADDR"),
-		CartAddr:    os.Getenv("CART_GRPC_ADDR"),
-		JWTSecret:   os.Getenv("JWT_SECRET"),
+		HTTPAddr:     envOrDefault("HTTP_ADDR", ":8080"),
+		OpsAddr:      envOrDefault("OPS_ADDR", ":9100"),
+		OTLPEndpoint: os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
+		OrdersURL:    os.Getenv("ORDERS_URL"),
+		CatalogAddr:  os.Getenv("CATALOG_GRPC_ADDR"),
+		CartAddr:     os.Getenv("CART_GRPC_ADDR"),
+		JWTSecret:    os.Getenv("JWT_SECRET"),
 	}
 	required := []struct{ key, value string }{
 		{"ORDERS_URL", cfg.OrdersURL},

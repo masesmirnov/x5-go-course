@@ -14,6 +14,7 @@ import (
 	catalogv1 "github.com/masesmirnov/x5-go-course/project/internal/gen/catalog/v1"
 	"github.com/masesmirnov/x5-go-course/project/internal/grpcserver"
 	"github.com/masesmirnov/x5-go-course/project/internal/repository/postgres"
+	"github.com/masesmirnov/x5-go-course/project/internal/telemetry"
 )
 
 func main() {
@@ -37,10 +38,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	logger := slog.New(telemetry.TraceLogs(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel})))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	stopTracing, err := telemetry.StartTracing(ctx, "catalog", cfg.OTLPEndpoint, logger)
+	if err != nil {
+		return err
+	}
+	defer stopTracing()
 
 	pool, err := postgres.NewPool(ctx, postgres.PoolConfig{
 		DatabaseURL:     cfg.DatabaseURL,
@@ -56,9 +63,18 @@ func run() error {
 		logger.Info("database connections closed")
 	}()
 
-	server := grpcserver.New(logger)
+	metrics := telemetry.NewRegistry()
+	postgres.RegisterPoolMetrics(metrics, pool)
+	opsStopped := telemetry.StartOps(ctx, cfg.OpsAddr, metrics, logger)
+
+	server := grpcserver.New(logger, metrics)
 	service := catalog.NewService(postgres.NewProductRepository(pool))
 	catalogv1.RegisterCatalogServiceServer(server, grpcserver.NewCatalogServer(service))
+	grpcserver.EnableHealth(server)
 
-	return grpcserver.Serve(ctx, server, cfg.GRPCAddr, cfg.ShutdownTimeout, logger)
+	err = grpcserver.Serve(ctx, server, cfg.GRPCAddr, cfg.ShutdownTimeout, logger)
+
+	stop()
+	<-opsStopped
+	return err
 }

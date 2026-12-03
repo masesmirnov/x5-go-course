@@ -14,12 +14,15 @@ import (
 	"github.com/masesmirnov/x5-go-course/project/internal/auth"
 	"github.com/masesmirnov/x5-go-course/project/internal/broker"
 	"github.com/masesmirnov/x5-go-course/project/internal/config"
+	cartv1 "github.com/masesmirnov/x5-go-course/project/internal/gen/cart/v1"
+	catalogv1 "github.com/masesmirnov/x5-go-course/project/internal/gen/catalog/v1"
 	"github.com/masesmirnov/x5-go-course/project/internal/grpcclient"
 	"github.com/masesmirnov/x5-go-course/project/internal/handler"
 	"github.com/masesmirnov/x5-go-course/project/internal/httpserver"
 	"github.com/masesmirnov/x5-go-course/project/internal/outbox"
 	"github.com/masesmirnov/x5-go-course/project/internal/repository/postgres"
 	"github.com/masesmirnov/x5-go-course/project/internal/service"
+	"github.com/masesmirnov/x5-go-course/project/internal/telemetry"
 )
 
 //	@title						Экспресс-заказы
@@ -50,10 +53,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	logger := slog.New(telemetry.TraceLogs(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel})))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	stopTracing, err := telemetry.StartTracing(ctx, "orders", cfg.OTLPEndpoint, logger)
+	if err != nil {
+		return err
+	}
+	defer stopTracing()
 
 	pool, err := postgres.NewPool(ctx, postgres.PoolConfig{
 		DatabaseURL:     cfg.DatabaseURL,
@@ -68,6 +77,11 @@ func run() error {
 		pool.Close()
 		logger.Info("database connections closed")
 	}()
+
+	metrics := telemetry.NewRegistry()
+	postgres.RegisterPoolMetrics(metrics, pool)
+	postgres.RegisterOutboxMetrics(metrics, pool)
+	opsStopped := telemetry.StartOps(ctx, cfg.OpsAddr, metrics, logger)
 
 	tokens, err := auth.NewTokenManager(cfg.JWTSecret, cfg.JWTTTL)
 	if err != nil {
@@ -84,13 +98,13 @@ func run() error {
 	var checkout *service.Checkout
 	deliveries := map[string]outbox.Handler{}
 	if cfg.CatalogAddr != "" {
-		catalogConn, err := grpcclient.Dial(cfg.CatalogAddr)
+		catalogConn, err := grpcclient.Dial(cfg.CatalogAddr, catalogv1.CatalogService_ServiceDesc.ServiceName)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = catalogConn.Close() }()
 
-		cartConn, err := grpcclient.Dial(cfg.CartAddr)
+		cartConn, err := grpcclient.Dial(cfg.CartAddr, cartv1.CartService_ServiceDesc.ServiceName)
 		if err != nil {
 			return err
 		}
@@ -122,7 +136,7 @@ func run() error {
 		}
 	}
 
-	worker := outbox.NewWorker(postgres.NewOutboxRepository(pool), deliveries, cfg.OutboxInterval, logger)
+	worker := outbox.NewWorker(postgres.NewOutboxRepository(pool), deliveries, cfg.OutboxInterval, logger, metrics)
 	workerStopped := make(chan struct{})
 	go func() {
 		defer close(workerStopped)
@@ -135,6 +149,7 @@ func run() error {
 		Tokens:         tokens,
 		Storage:        pool,
 		Logger:         logger,
+		Metrics:        metrics,
 		RequestTimeout: cfg.RequestTimeout,
 	})
 	err = httpserver.Run(ctx, router, httpserver.Config{
@@ -145,6 +160,7 @@ func run() error {
 
 	stop()
 	<-workerStopped
+	<-opsStopped
 	return err
 }
 

@@ -7,12 +7,17 @@ import (
 	"log/slog"
 	"net"
 	"runtime/debug"
+	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc/filters"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
@@ -21,14 +26,42 @@ import (
 	"github.com/masesmirnov/x5-go-course/project/internal/requestid"
 )
 
-func New(logger *slog.Logger) *grpc.Server {
-	server := grpc.NewServer(grpc.ChainUnaryInterceptor(
-		loggingInterceptor(logger),
-		recoveryInterceptor(logger),
-		errorInterceptor(logger),
-	))
-	healthv1.RegisterHealthServer(server, health.NewServer())
-	return server
+const (
+	maxConnectionAge      = 5 * time.Minute
+	maxConnectionAgeGrace = 30 * time.Second
+)
+
+// New builds a server with the interceptors every service needs.
+//
+// A connection lives for a few minutes at most, then the server asks the
+// client to reconnect. On reconnect the client looks the address up again, so
+// it finds new copies of the service and leaves an address that now belongs
+// to somebody else.
+func New(logger *slog.Logger, metrics prometheus.Registerer) *grpc.Server {
+	return grpc.NewServer(
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			MaxConnectionAge:      maxConnectionAge,
+			MaxConnectionAgeGrace: maxConnectionAgeGrace,
+		}),
+		grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithFilter(filters.Not(filters.HealthCheck())))),
+		grpc.ChainUnaryInterceptor(
+			metricsInterceptor(metrics),
+			loggingInterceptor(logger),
+			recoveryInterceptor(logger),
+			errorInterceptor(logger),
+		),
+	)
+}
+
+// EnableHealth registers the health service. It reports the server as a whole
+// and every service registered before the call by name, so a client that has
+// reached the wrong server learns it from the answer about its own service.
+func EnableHealth(server *grpc.Server) {
+	checks := health.NewServer()
+	for service := range server.GetServiceInfo() {
+		checks.SetServingStatus(service, healthv1.HealthCheckResponse_SERVING)
+	}
+	healthv1.RegisterHealthServer(server, checks)
 }
 
 // Serve runs the server until ctx is cancelled, then lets active calls finish
@@ -80,7 +113,11 @@ func loggingInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 
 		response, err := handler(ctx, request)
 
-		logger.InfoContext(ctx, "call completed",
+		level := slog.LevelInfo
+		if strings.HasPrefix(info.FullMethod, "/grpc.health.") {
+			level = slog.LevelDebug
+		}
+		logger.Log(ctx, level, "call completed",
 			slog.String("method", info.FullMethod),
 			slog.String("code", status.Code(err).String()),
 			slog.String("duration", time.Since(start).String()),
@@ -111,6 +148,9 @@ func errorInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 		response, err := handler(ctx, request)
 		if err == nil {
 			return response, nil
+		}
+		if _, ready := status.FromError(err); ready {
+			return nil, err
 		}
 
 		switch {
