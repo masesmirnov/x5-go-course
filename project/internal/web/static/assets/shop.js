@@ -10,7 +10,6 @@ const AISLES = [
   { category: 'drinks', title: 'Напитки', nav: 'Напитки' },
   { category: 'sweets', title: 'Сладкое и снеки', nav: 'Сладкое' },
 ];
-const HERO = ['olive-oil', 'cheese', 'milk', 'bananas', 'honey', 'chips', 'eggs', 'kvass'];
 const HOME_TITLE = document.title;
 const CATALOG_PAGE = 200;
 const ORDERS_PAGE = 200;
@@ -18,6 +17,9 @@ const MAX_QUANTITY = 99;
 const FEED_RETRY_MIN = 2000;
 const FEED_RETRY_MAX = 30000;
 const POLL_INTERVAL = 5000;
+const MOSCOW = [37.6176, 55.7558];
+const FLAT = /(?:кв\.?|квартира)\s*№?\s*(\d{1,4}[а-яa-z]?)/i;
+const PIN = '<svg viewBox="0 0 32 40" aria-hidden="true"><path d="M16 38.5S3 27 3 16a13 13 0 0 1 26 0c0 11-13 22.5-13 22.5z"/><circle cx="16" cy="16" r="5"/></svg>';
 
 const STATUS = { new: 'Принят', processing: 'Собирается', completed: 'Выдан', cancelled: 'Отменён' };
 const ACTIVE = ['new', 'processing'];
@@ -73,6 +75,8 @@ let feedAbort = null;
 let feedLive = false;
 let reloadTimer = 0;
 let routed = false;
+let maps = null;
+let picker = null;
 
 const esc = (text) => String(text).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const money = (kop) => `${Math.floor(kop / 100).toLocaleString('ru-RU')}${kop % 100 ? `<span class="visually-hidden">,</span><span class="kop">${String(kop % 100).padStart(2, '0')}</span>` : ''} <span class="rub">₽</span>`;
@@ -89,7 +93,7 @@ const customer = () => session?.role === 'customer';
 const inBag = (id) => cart.items.find((item) => item.product_id === id)?.quantity || 0;
 const pic = (id) => goods.get(id)?.pic || picture('');
 const pics = (order) => bagPicture(order.items.map((item) => goods.get(item.product_id)?.image || ''));
-const flat = (line) => line?.match(/(?:кв\.?|квартира)\s*№?\s*(\d{1,4}[а-яa-z]?)/i)?.[1];
+const flat = (line) => line?.match(FLAT)?.[1];
 const place = (address) => (address.label ? `${address.label}, ${address.line}` : address.line);
 const chosen = () => addresses.find((address) => address.id === Number(localStorage.getItem('address'))) || addresses[0];
 
@@ -276,7 +280,7 @@ function onEvent() {
   clearTimeout(reloadTimer);
   reloadTimer = setTimeout(() => attempt(async () => {
     await Promise.all([loadOrders(), trip.order && loadTrip(trip.order.id, true)]);
-    if (['orders', 'account'].includes(document.body.dataset.view) && !document.activeElement.matches('input, textarea')) route(true);
+    if (['orders', 'account'].includes(document.body.dataset.view) && !document.activeElement.matches('input, textarea') && !picker) route(true);
   }), 300);
 }
 
@@ -373,6 +377,82 @@ async function addAddress(form) {
   return added;
 }
 
+function loadMaps() {
+  maps ??= fetch('/assets/maps.json').then((response) => response.json()).then((keys) => new Promise((resolve, reject) => {
+    if (!Object.values(keys).every(Boolean)) throw new Error('no map keys');
+    const script = document.createElement('script');
+    script.src = `https://api-maps.yandex.ru/v3/?${new URLSearchParams({ apikey: keys.key, lang: 'ru_RU' })}`;
+    script.onload = () => (window.ymaps3 ? resolve(ymaps3.ready.then(() => keys)) : reject());
+    script.onerror = reject;
+    document.head.append(script);
+  }));
+  return maps;
+}
+
+async function yandex(url, params) {
+  const response = await fetch(`${url}?${new URLSearchParams(params)}`);
+  if (!response.ok) throw new Error(response.status);
+  return response.json();
+}
+
+async function geocode(apikey, params) {
+  const data = await yandex('https://geocode-maps.yandex.ru/v1/', { apikey, format: 'json', lang: 'ru_RU', results: 1, ...params });
+  const found = data.response.GeoObjectCollection.featureMember[0]?.GeoObject;
+  return found && { name: found.name, at: found.Point.pos.split(' ').map(Number) };
+}
+
+async function drawMap(box) {
+  if (box === picker?.box) return;
+  picker?.map?.destroy();
+  picker = box && { box };
+  if (!box) return;
+  try {
+    const keys = await loadMaps();
+    if (picker?.box !== box) return;
+    const { YMap, YMapDefaultSchemeLayer, YMapDefaultFeaturesLayer, YMapMarker, YMapListener } = ymaps3;
+    const field = $('line');
+    let asked = 0, typing = 0;
+    const fill = async (at) => {
+      const ask = ++asked;
+      const found = await geocode(keys.geocoder, { geocode: at.join(), kind: 'house' }).catch(() => null);
+      if (ask !== asked || !found) return;
+      const apt = flat(field.value);
+      field.value = apt ? `${found.name}, кв. ${apt}` : found.name;
+    };
+    const pin = document.createElement('div');
+    pin.className = 'pin';
+    pin.innerHTML = PIN;
+    const put = (at) => {
+      marker.update({ coordinates: at });
+      fill(at);
+    };
+    const marker = new YMapMarker({ coordinates: MOSCOW, draggable: true, onDragEnd: put }, pin);
+    box.hidden = false;
+    const map = new YMap(box, { location: { center: MOSCOW, zoom: 11 }, mode: 'raster', distributionPosition: 'top left', behaviors: ['drag', 'pinchZoom', 'scrollZoom'] });
+    picker.map = map;
+    map.addChild(new YMapDefaultSchemeLayer({})).addChild(new YMapDefaultFeaturesLayer({})).addChild(marker)
+      .addChild(new YMapListener({ layer: 'any', onFastClick: (object, event) => object?.type !== 'marker' && put(event.coordinates) }));
+    const seek = () => {
+      const ask = ++asked;
+      clearTimeout(typing);
+      typing = setTimeout(async () => {
+        if (!box.isConnected) return;
+        const text = field.value.replace(FLAT, '').trim();
+        if (text.length < 3) return;
+        const hit = (await yandex('https://suggest-maps.yandex.ru/v1/suggest', { apikey: keys.suggest, text, lang: 'ru', ll: map.center.join(), spn: '0.5,0.5', types: 'house,street', attrs: 'uri', results: 1 }).catch(() => null))?.results?.[0];
+        const found = hit?.uri && await geocode(keys.geocoder, { uri: hit.uri }).catch(() => null);
+        if (ask !== asked || !found || !box.isConnected) return;
+        marker.update({ coordinates: found.at });
+        map.update({ location: { center: found.at, zoom: 16, duration: 300 } });
+      }, 500);
+    };
+    field.addEventListener('input', seek);
+    if (field.value) seek();
+  } catch {
+    box.hidden = true;
+  }
+}
+
 async function placeOrder(form) {
   const submit = form.querySelector('[type="submit"]');
   let leaving = false;
@@ -465,7 +545,7 @@ function drawShelves() {
     return items.length ? `<section class="aisle"><div class="container"><h2>${aisle.title}</h2></div><ul class="container shelf">${items.map(shelfItem).join('')}</ul></section>` : '';
   }).join('');
   const none = goods.size ? `На полках нет «${esc(query)}»` : 'Полки пока пусты';
-  mount($('shelves'), html || `<section class="container none"><h2>${none}</h2>${goods.size ? '<button class="btn" type="button" data-reset>Показать все ряды</button>' : ''}</section>`);
+  mount($('shelves'), html || `<section class="container none"><img class="cat" src="/assets/cat-search.webp" width="1200" height="261" alt=""><h2>${none}</h2>${goods.size ? '<button class="btn" type="button" data-reset>Показать все ряды</button>' : ''}</section>`);
 }
 
 function drawTabs() {
@@ -495,7 +575,7 @@ function drawBag() {
   mount($('sheetbag'), bagPicture(lines.map((line) => line.image)));
   mount($('sheetbody'), units
     ? `<ul class="lines">${lines.map((line) => { const item = goods.get(line.product_id) || { id: line.product_id, name: line.name, left: 0 }; return `<li class="line">${picture(line.image)}<div><h3 class="name">${esc(line.name || `Товар № ${line.product_id}`)}</h3><p class="meta">${line.available ? esc(line.weight) : `<span class="err">${shortage(line)}</span>`}</p></div><span class="price">${money(line.subtotal)}</span><span class="ctl" data-ctl="${line.product_id}">${control(item)}</span></li>`; }).join('')}</ul>`
-    : '<div class="empty"><p>В пакете пока пусто. Снимите что-нибудь с полки, и оно окажется здесь.</p><button class="btn" type="button" data-close>Вернуться к полкам</button></div>');
+    : '<div class="empty"><img class="cat" src="/assets/cat-bag.webp" width="540" height="718" alt=""><p>В пакете пока пусто. Снимите что-нибудь с полки, и оно окажется здесь.</p><button class="btn" type="button" data-close>Вернуться к полкам</button></div>');
   $('sheetfoot').hidden = !units;
   $('sheetfoot').innerHTML = `<dl class="totals"><dt>Товары</dt><dd>${money(cart.total_price)}</dd><dt>Доставка</dt><dd>${cart.delivery_price ? money(cart.delivery_price) : 'бесплатно'}</dd><dt class="sum">Итого</dt><dd class="sum">${money(cart.total_price + cart.delivery_price)}</dd></dl>` +
     (left ? `<div class="free"><span>Ещё ${plain(left)}, и доставка станет бесплатной</span><progress max="100" value="${share}" aria-label="До бесплатной доставки"></progress></div>` : '') +
@@ -536,6 +616,7 @@ const head = (title, lede) => `<div class="container view-head"><h1 tabindex="-1
 const rows = (lines) => `<ul class="rows">${lines.map((line) => { const id = line.product_id; const weight = line.weight || goods.get(id)?.weight; return `<li class="row">${pic(id)}<div><p class="name">${esc(line.name)}</p><p class="meta">${line.quantity} × ${esc(weight || 'шт.')}</p></div><span class="price">${money(line.subtotal ?? line.price * line.quantity)}</span></li>`; }).join('')}</ul>`;
 const picks = (legend, extra) => `<fieldset class="picks"><legend>${legend}</legend>${addresses.map((address) => `<label class="pick"><input type="radio" name="place" value="${address.id}"${address === chosen() ? ' checked' : ''}><span>${esc(place(address))}${address.entrance || address.floor ? `<span class="meta">${esc([address.entrance && `подъезд ${address.entrance}`, address.floor && `этаж ${address.floor}`].filter(Boolean).join(', '))}</span>` : ''}</span>${extra ? extra(address) : ''}</label>`).join('')}</fieldset>`;
 const addressFields = `<div class="field"><label for="line">Улица, дом, квартира</label><input id="line" name="line" maxlength="200" autocomplete="street-address" aria-describedby="line-err"><p class="err" id="line-err" hidden>Введите адрес</p></div>
+  <div class="map" id="map" hidden></div>
   <div class="pair">
     <div class="field"><label for="entrance">Подъезд</label><input id="entrance" name="entrance" inputmode="numeric" maxlength="10" autocomplete="off"></div>
     <div class="field"><label for="floor">Этаж</label><input id="floor" name="floor" inputmode="numeric" maxlength="10" autocomplete="off"></div>
@@ -580,7 +661,7 @@ function checkoutView() {
 
 function ordersView() {
   if (!customer()) return gate('Заказы видны только после входа.');
-  if (!orders.length) return head('Заказов пока нет', 'Соберите первый пакет, и он встанет на эту полку.') + '<div class="container"><a class="btn btn-primary" href="#shelves">К полкам</a></div>';
+  if (!orders.length) return head('Заказов пока нет', 'Соберите первый пакет, и он встанет на эту полку.') + '<div class="container"><img class="cat" src="/assets/cat-sleep.webp" width="1200" height="222" alt=""><a class="btn btn-primary" href="#shelves">К полкам</a></div>';
   const part = (title, list) => (list.length ? `<section class="aisle"><div class="container"><h2>${title}</h2></div><ul class="container shelf">${list.map(orderItem).join('')}</ul></section>` : '');
   return head('Мои заказы') + part('Сейчас', orders.filter(active)) + part('Раньше', orders.filter((order) => !active(order)));
 }
@@ -618,7 +699,7 @@ function orderView(id) {
   const address = to?.address && [to.address, to.entrance && `подъезд ${to.entrance}`, to.floor && `этаж ${to.floor}`].filter(Boolean).join(', ');
   return `<div class="container view-head"><h1 tabindex="-1" id="o-title"></h1><p id="o-lede"></p><p class="visually-hidden" id="o-live" role="status"></p></div>
   <div class="container trip" id="o-trip">
-    <div class="trip-stage" id="o-stage" role="img"><div class="trip-goods">${order.items.slice(0, 5).map((line) => pic(line.product_id)).join('')}</div><div class="trip-bag">${pics(order)}</div><div class="trip-door">${door(flat(to?.address), to?.floor && esc(to.floor))}</div></div>
+    <div class="trip-stage" id="o-stage" role="img"><div class="trip-goods">${order.items.slice(0, 5).map((line) => pic(line.product_id)).join('')}</div><div class="trip-bag">${pics(order)}</div><img class="trip-cat" src="/assets/cat-door.webp" width="313" height="504" alt=""><div class="trip-door">${door(flat(to?.address), to?.floor && esc(to.floor))}</div></div>
     <ol class="trip-rail" id="o-rail" aria-label="История статусов"></ol>
   </div>
   <div class="container cols">
@@ -682,12 +763,14 @@ function route(keep) {
   if ($('sheet').open && keep !== true) $('sheet').close();
   if (home) {
     $('view').innerHTML = '';
+    drawMap();
     document.title = HOME_TITLE;
     const target = hash.length > 1 && !hash.startsWith('#/') && document.getElementById(hash.slice(1));
     if (target) target.scrollIntoView({ behavior: 'instant' }); else if (hash) window.scrollTo({ top: 0, behavior: 'instant' });
     return;
   }
   mount($('view'), (views[name] || (() => head('Такой страницы нет') + '<div class="container"><a class="btn" href="#shelves">К полкам</a></div>'))(parts[1]));
+  drawMap();
   const title = $('view').querySelector('h1');
   if (trip.order) {
     paintOrder(false);
@@ -738,6 +821,7 @@ document.addEventListener('change', (event) => {
   $('addr').value = event.target.value;
 });
 document.addEventListener('input', (event) => { if (event.target.id === 'note') note = event.target.value; });
+document.addEventListener('focusin', (event) => { if (event.target.closest('#newplace, #newaddress')) drawMap($('map')); });
 document.addEventListener('submit', (event) => {
   const form = event.target;
   if (!form.closest('#view')) return;
@@ -756,7 +840,6 @@ $('sheetclose').addEventListener('click', () => $('sheet').close());
 $('sheet').addEventListener('click', (event) => { if (event.target === $('sheet')) $('sheet').close(); });
 
 document.documentElement.classList.add('js');
-mount($('heroshelf'), HERO.map(picture).join(''));
 drawOrders();
 drawBag();
 attempt(async () => {
