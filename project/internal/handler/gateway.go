@@ -80,6 +80,7 @@ func NewGatewayRouter(deps GatewayDependencies) http.Handler {
 	router.Get("/health", h.health)
 	router.Get("/ready", h.ready)
 	router.Get("/", deps.Pages.ServeHTTP)
+	router.Get("/console/", deps.Pages.ServeHTTP)
 	router.Get("/assets/*", deps.Pages.ServeHTTP)
 	router.With(h.authenticate).Get(eventsStreamPath, h.streamEvents)
 	router.Group(func(r chi.Router) {
@@ -137,15 +138,20 @@ func NewOrdersProxy(target *url.URL, logger *slog.Logger) http.Handler {
 }
 
 type productResponse struct {
-	ID    int64  `json:"id" example:"1"`
-	Name  string `json:"name" example:"Молоко 3,2% 930 мл"`
-	Price int64  `json:"price" example:"8990"`
-	Stock int32  `json:"stock" example:"40"`
+	ID       int64  `json:"id" example:"1"`
+	Name     string `json:"name" example:"Молоко 3,2%"`
+	Price    int64  `json:"price" example:"8990"`
+	Stock    int32  `json:"stock" example:"40"`
+	Category string `json:"category" example:"dairy"`
+	Image    string `json:"image" example:"milk"`
+	Weight   string `json:"weight" example:"930 мл"`
 }
 
 type cartItemResponse struct {
 	ProductID int64  `json:"product_id" example:"1"`
-	Name      string `json:"name" example:"Молоко 3,2% 930 мл"`
+	Name      string `json:"name" example:"Молоко 3,2%"`
+	Image     string `json:"image" example:"milk"`
+	Weight    string `json:"weight" example:"930 мл"`
 	Price     int64  `json:"price" example:"8990"`
 	Quantity  int    `json:"quantity" example:"2"`
 	Subtotal  int64  `json:"subtotal" example:"17980"`
@@ -153,8 +159,10 @@ type cartItemResponse struct {
 }
 
 type cartResponse struct {
-	Items      []cartItemResponse `json:"items"`
-	TotalPrice int64              `json:"total_price" example:"17980"`
+	Items            []cartItemResponse `json:"items"`
+	TotalPrice       int64              `json:"total_price" example:"17980"`
+	DeliveryPrice    int64              `json:"delivery_price" example:"9900"`
+	FreeDeliveryFrom int64              `json:"free_delivery_from" example:"150000"`
 }
 
 type cartQuantityRequest struct {
@@ -333,12 +341,14 @@ func (h *gatewayHandler) writeCart(w http.ResponseWriter, r *http.Request, items
 		}
 	}
 
-	response := cartResponse{Items: make([]cartItemResponse, 0, len(items))}
+	response := cartResponse{Items: make([]cartItemResponse, 0, len(items)), FreeDeliveryFrom: order.FreeDeliveryFrom}
 	for _, item := range items {
 		product, exists := found[item.ProductID]
 		line := cartItemResponse{
 			ProductID: item.ProductID,
 			Name:      product.Name,
+			Image:     product.Image,
+			Weight:    product.Weight,
 			Price:     product.Price,
 			Quantity:  item.Quantity,
 			Subtotal:  product.Price * int64(item.Quantity),
@@ -347,6 +357,7 @@ func (h *gatewayHandler) writeCart(w http.ResponseWriter, r *http.Request, items
 		response.Items = append(response.Items, line)
 		response.TotalPrice += line.Subtotal
 	}
+	response.DeliveryPrice = order.DeliveryPrice(response.TotalPrice)
 	writeJSON(w, http.StatusOK, response)
 }
 

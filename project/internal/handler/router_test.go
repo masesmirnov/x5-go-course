@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	_ "github.com/masesmirnov/x5-go-course/project/docs"
 	"github.com/masesmirnov/x5-go-course/project/internal/auth"
 	"github.com/masesmirnov/x5-go-course/project/internal/handler"
 	"github.com/masesmirnov/x5-go-course/project/internal/order"
@@ -49,6 +50,7 @@ func bearer(t *testing.T, userID int64, role auth.Role) string {
 func routerWith(orders *service.OrderService, pinger handler.Pinger, logger *slog.Logger, timeout time.Duration) http.Handler {
 	return handler.NewRouter(handler.Dependencies{
 		Orders:         orders,
+		Addresses:      service.NewAddressService(memory.NewAddressRepository()),
 		Auth:           auth.NewService(memory.NewUserRepository(), tokens),
 		Tokens:         tokens,
 		Storage:        pinger,
@@ -493,12 +495,16 @@ func TestRequestIDIsGenerated(t *testing.T) {
 	assert.Len(t, response.Header().Get("X-Request-ID"), 36)
 }
 
-func TestSwaggerUI(t *testing.T) {
+func TestAPIDocs(t *testing.T) {
 	t.Parallel()
 
-	response := do(t, newRouter(), http.MethodGet, "/swagger/index.html", "")
+	page := do(t, newRouter(), http.MethodGet, "/swagger/index.html", "")
+	spec := do(t, newRouter(), http.MethodGet, "/swagger/doc.json", "")
 
-	assert.Equal(t, http.StatusOK, response.Code)
+	assert.Equal(t, http.StatusOK, page.Code)
+	assert.Contains(t, page.Body.String(), "/swagger/doc.json")
+	assert.Equal(t, http.StatusOK, spec.Code)
+	assert.Contains(t, spec.Body.String(), `"/api/v1/orders/checkout"`)
 }
 
 func TestAuthentication(t *testing.T) {
@@ -561,7 +567,9 @@ func TestAuthorization(t *testing.T) {
 		{name: "another customer does not see the order", authorization: boris, method: http.MethodGet, path: "/api/v1/orders/1", wantStatus: http.StatusNotFound, wantCode: "ORDER_NOT_FOUND"},
 		{name: "another customer does not see the history", authorization: boris, method: http.MethodGet, path: "/api/v1/orders/1/history", wantStatus: http.StatusNotFound, wantCode: "ORDER_NOT_FOUND"},
 		{name: "operator reads any order", authorization: operator, method: http.MethodGet, path: "/api/v1/orders/1", wantStatus: http.StatusOK},
-		{name: "customer cannot change the status", authorization: anna, method: http.MethodPatch, path: "/api/v1/orders/1/status", body: `{"status":"cancelled"}`, wantStatus: http.StatusForbidden, wantCode: "FORBIDDEN"},
+		{name: "customer cannot move the order forward", authorization: anna, method: http.MethodPatch, path: "/api/v1/orders/1/status", body: `{"status":"processing"}`, wantStatus: http.StatusForbidden, wantCode: "FORBIDDEN"},
+		{name: "another customer cannot cancel the order", authorization: boris, method: http.MethodPatch, path: "/api/v1/orders/1/status", body: `{"status":"cancelled"}`, wantStatus: http.StatusNotFound, wantCode: "ORDER_NOT_FOUND"},
+		{name: "owner cancels the order", authorization: anna, method: http.MethodPatch, path: "/api/v1/orders/1/status", body: `{"status":"cancelled"}`, wantStatus: http.StatusOK},
 	}
 
 	for _, tt := range tests {

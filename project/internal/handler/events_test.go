@@ -42,22 +42,28 @@ func TestGateway_EventFeed(t *testing.T) {
 	}
 
 	assert.Equal(t, http.StatusUnauthorized, open("").StatusCode)
-	assert.Equal(t, http.StatusForbidden, open(bearer(t, 1, auth.RoleCustomer)).StatusCode)
 
 	stream := open(bearer(t, 100, auth.RoleOperator))
 	require.Equal(t, http.StatusOK, stream.StatusCode)
 	assert.Equal(t, "text/event-stream", stream.Header.Get("Content-Type"))
+	own := open(bearer(t, 1, auth.RoleCustomer))
+	require.Equal(t, http.StatusOK, own.StatusCode)
 
-	hub.Publish([]byte(`{"type":"order.status_changed","order_id":900001,"version":1}`))
+	hub.Publish([]byte(`{"type":"order.status_changed","order_id":900001,"customer_id":2,"version":1}`))
+	hub.Publish([]byte(`{"type":"order.status_changed","order_id":900002,"customer_id":1,"version":1}`))
 
-	lines := bufio.NewScanner(stream.Body)
-	for lines.Scan() {
-		if got, found := strings.CutPrefix(lines.Text(), "data: "); found {
-			assert.Contains(t, got, `"order_id":900001`)
-			return
+	first := func(response *http.Response) string {
+		lines := bufio.NewScanner(response.Body)
+		for lines.Scan() {
+			if got, found := strings.CutPrefix(lines.Text(), "data: "); found {
+				return got
+			}
 		}
+		t.Fatalf("the stream ended without an event: %v", lines.Err())
+		return ""
 	}
-	t.Fatalf("the stream ended without an event: %v", lines.Err())
+	assert.Contains(t, first(stream), `"order_id":900001`)
+	assert.Contains(t, first(own), `"order_id":900002`)
 }
 
 func TestGateway_EventFeedEndsWhenHubCloses(t *testing.T) {
@@ -109,9 +115,15 @@ func TestGateway_ServesPages(t *testing.T) {
 	page := doAs(t, gateway, "", http.MethodGet, "/", "")
 	require.Equal(t, http.StatusOK, page.Code)
 	assert.Contains(t, page.Header().Get("Content-Type"), "text/html")
-	assert.Contains(t, page.Body.String(), "Экспресс-заказы")
+	assert.Contains(t, page.Body.String(), "/assets/shop.js")
 
-	script := doAs(t, gateway, "", http.MethodGet, "/assets/app.js", "")
-	require.Equal(t, http.StatusOK, script.Code)
-	assert.Contains(t, script.Header().Get("Content-Type"), "javascript")
+	console := doAs(t, gateway, "", http.MethodGet, "/console/", "")
+	require.Equal(t, http.StatusOK, console.Code)
+	assert.Contains(t, console.Body.String(), "/assets/console.js")
+
+	for _, path := range []string{"/assets/shop.js", "/assets/pictures.js", "/assets/console.js"} {
+		script := doAs(t, gateway, "", http.MethodGet, path, "")
+		require.Equal(t, http.StatusOK, script.Code)
+		assert.Contains(t, script.Header().Get("Content-Type"), "javascript")
+	}
 }

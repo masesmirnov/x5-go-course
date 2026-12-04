@@ -8,7 +8,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
-	httpSwagger "github.com/swaggo/http-swagger/v2"
 
 	"github.com/masesmirnov/x5-go-course/project/internal/auth"
 	"github.com/masesmirnov/x5-go-course/project/internal/service"
@@ -22,6 +21,7 @@ type Pinger interface {
 
 type Dependencies struct {
 	Orders         *service.OrderService
+	Addresses      *service.AddressService
 	Auth           *auth.Service
 	Tokens         *auth.TokenManager
 	Storage        Pinger
@@ -38,15 +38,17 @@ type common struct {
 
 type ordersHandler struct {
 	common
-	orders *service.OrderService
-	auth   *auth.Service
+	orders    *service.OrderService
+	addresses *service.AddressService
+	auth      *auth.Service
 }
 
 func NewRouter(deps Dependencies) http.Handler {
 	h := &ordersHandler{
-		common: common{tokens: deps.Tokens, storage: deps.Storage, logger: deps.Logger},
-		orders: deps.Orders,
-		auth:   deps.Auth,
+		common:    common{tokens: deps.Tokens, storage: deps.Storage, logger: deps.Logger},
+		orders:    deps.Orders,
+		addresses: deps.Addresses,
+		auth:      deps.Auth,
 	}
 	router := chi.NewRouter()
 	router.Use(tracingMiddleware())
@@ -59,7 +61,8 @@ func NewRouter(deps Dependencies) http.Handler {
 	router.MethodNotAllowed(h.methodNotAllowed)
 	router.Get("/health", h.health)
 	router.Get("/ready", h.ready)
-	router.Get("/swagger/*", httpSwagger.WrapHandler)
+	router.Get("/swagger/index.html", h.apiDocs)
+	router.Get("/swagger/doc.json", h.apiSpec)
 	router.Route("/api/v1", func(r chi.Router) {
 		r.Use(timeoutMiddleware(deps.RequestTimeout))
 		r.Post("/auth/register", h.register)
@@ -72,6 +75,12 @@ func NewRouter(deps Dependencies) http.Handler {
 			r.Get("/{id}", h.getOrder)
 			r.Patch("/{id}/status", h.updateOrderStatus)
 			r.Get("/{id}/history", h.orderHistory)
+		})
+		r.Route("/addresses", func(r chi.Router) {
+			r.Use(h.authenticate)
+			r.Get("/", h.listAddresses)
+			r.Post("/", h.addAddress)
+			r.Delete("/{id}", h.deleteAddress)
 		})
 	})
 
