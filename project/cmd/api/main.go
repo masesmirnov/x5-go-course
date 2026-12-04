@@ -6,10 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
 	"syscall"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	_ "github.com/masesmirnov/x5-go-course/project/docs"
 	"github.com/masesmirnov/x5-go-course/project/internal/auth"
@@ -21,6 +24,7 @@ import (
 	"github.com/masesmirnov/x5-go-course/project/internal/handler"
 	"github.com/masesmirnov/x5-go-course/project/internal/httpserver"
 	"github.com/masesmirnov/x5-go-course/project/internal/outbox"
+	"github.com/masesmirnov/x5-go-course/project/internal/payment"
 	"github.com/masesmirnov/x5-go-course/project/internal/repository/postgres"
 	"github.com/masesmirnov/x5-go-course/project/internal/service"
 	"github.com/masesmirnov/x5-go-course/project/internal/telemetry"
@@ -158,9 +162,22 @@ func run() error {
 		worker.Run(workerCtx)
 	}()
 
+	orders := service.NewOrderService(postgres.NewOrderRepository(pool), checkout)
+	var payments *service.PaymentService
+	if cfg.YooKassaShopID != "" {
+		provider := &payment.YooKassa{
+			URL:       payment.YooKassaURL,
+			ShopID:    cfg.YooKassaShopID,
+			SecretKey: cfg.YooKassaKey,
+			Client:    &http.Client{Timeout: cfg.RequestTimeout, Transport: otelhttp.NewTransport(http.DefaultTransport)},
+		}
+		payments = service.NewPaymentService(orders, postgres.NewPaymentRepository(pool), provider, cfg.PaymentReturnURL)
+	}
+
 	router := handler.NewRouter(handler.Dependencies{
-		Orders:         service.NewOrderService(postgres.NewOrderRepository(pool), checkout),
+		Orders:         orders,
 		Addresses:      service.NewAddressService(addresses),
+		Payments:       payments,
 		Auth:           authService,
 		Tokens:         tokens,
 		Storage:        pool,
