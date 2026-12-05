@@ -3,6 +3,7 @@ name: test
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   lint:
@@ -17,6 +18,11 @@ jobs:
       - uses: golangci/golangci-lint-action@v9
         with:
           version: v2.11.4
+          install-only: true
+      - run: |
+          for mod in $(git ls-files '*go.mod' ':!project'); do
+            (cd "$(dirname "$mod")" && golangci-lint run ./...) || exit 1
+          done
 
   test:
     strategy:
@@ -27,18 +33,58 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
           cache: false
-      - run: go test ./...
+      - shell: bash
+        run: |
+          for mod in $(git ls-files '*go.mod'); do
+            (cd "$(dirname "$mod")" && go test ./...) || exit 1
+          done
+      - if: runner.os == 'Linux'
+        run: |
+          for stage in bonus/concurrency/*/; do
+            (cd "$stage" && go test -race -cover ./...) || exit 1
+          done
       - if: runner.os == 'Linux'
         run: |
           shopt -s nullglob
           {
             echo '```console'
             for dir in lesson*/*/; do
+              [ -f "$dir/go.mod" ] && continue
               echo "\$ go run ./${dir%/}"
               go run "./$dir"
               echo
             done
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: lesson14
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d lesson14"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/lesson14?sslmode=disable
+    defaults:
+      run:
+        working-directory: lesson14/usersapi
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: lesson14/usersapi/go.mod
+          cache: false
+      - run: go run github.com/pressly/goose/v3/cmd/goose@v3.24.1 -dir migrations postgres "$DATABASE_URL" up
+      - run: go test -count=1 -cover ./...
