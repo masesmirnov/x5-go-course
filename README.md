@@ -2,6 +2,7 @@
 
 [![test](https://github.com/masesmirnov/x5-go-course/actions/workflows/test.yml/badge.svg)](https://github.com/masesmirnov/x5-go-course/actions/workflows/test.yml)
 [![go](https://img.shields.io/github/go-mod/go-version/masesmirnov/x5-go-course)](go.mod)
+[![demo](https://img.shields.io/badge/demo-live-2ea44f)](https://polka.maserov.com)
 
 Мои домашки по курсу X5 Tech в ВШЭ, осень 2026.
 
