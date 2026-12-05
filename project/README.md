@@ -4,6 +4,13 @@
 
 Итоговый проект курса «Разработка на Go» от X5 Tech. Внутри четыре сервиса на Go: шлюз, заказы, каталог и корзина.
 
+## На сервере
+
+- витрина: https://polka.maserov.com, консоль оператора: https://polka.maserov.com/console/
+- Документация API (Scalar): https://polka.maserov.com/swagger/index.html
+- дашборд Grafana: https://polka-grafana.maserov.com/d/express-orders/jekspress-zakazy
+- трассы в Jaeger: https://polka-jaeger.maserov.com
+
 ## Быстрый старт
 
 Нужен только Docker.
